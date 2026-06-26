@@ -12,6 +12,11 @@ _swt_report() { # status msg
   fi
 }
 
+skip_test() { # msg
+  SWT_TESTS_RUN=$((SWT_TESTS_RUN+1))
+  printf '  skip %s\n' "$1"
+}
+
 assert_eq() { # expected actual [msg]
   local e="$1" a="$2" m="${3:-}"
   if [[ "$e" == "$a" ]]; then _swt_report ok "${m:-eq} ['$a']"

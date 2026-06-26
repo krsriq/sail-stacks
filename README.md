@@ -1,0 +1,95 @@
+# Sail Worktree
+
+`sail-worktree` lets you run multiple Laravel Sail git worktrees simultaneously
+without duplicating the heavy shared infrastructure. Each worktree gets its own
+app container on a deterministic port, but shares the main stack's database,
+Redis, object storage (rustfs/MinIO), and Docker network — so you can test a
+feature branch side-by-side with production without extra RAM or boot time.
+
+## Shared-infrastructure diagram
+
+```
+Main Sail stack (docker compose up -d)
+├── db          (MySQL)       ─── shared ──┐
+├── redis                     ─── shared ──┤
+├── minio/rustfs              ─── shared ──┤
+└── laravel.test (main app)                │
+                                           │  same Docker network
+Worktree: feature/my-feature              │
+└── laravel.test (worktree app) ──────────┘
+    port 8200 / vite 5274 / reverb 8090
+    compose.sail-worktree.yaml (gitignored)
+```
+
+## Requirements
+
+| Dependency                           | Min version | Notes                                                                                                                                                                                                         |
+|--------------------------------------|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **bash**                             | 4.0         | Ships with most Linux distros; macOS ships bash 3 — install via `brew install bash`                                                                                                                           |
+| **git**                              | 2.5         | Required for `git worktree` support                                                                                                                                                                           |
+| **Docker Engine**                    | 20.10       | Must include the **Compose V2 plugin** (`docker compose`, not the legacy `docker-compose`)                                                                                                                    |
+| **iproute2** (`ss`)                  | any         | Used to detect host-bound ports; standard on Linux. Not available by default on macOS — install via `brew install iproute2mac`, or omit it (port collision detection falls back to `.env`-file scanning only) |
+| **GNU coreutils** (`sha1sum`, `sed`) | any         | `sha1sum` and `sed -i` (in-place without a suffix) are GNU-specific. macOS ships BSD `sed` and `shasum` instead — install via `brew install coreutils gnu-sed` and ensure they precede `/usr/bin` on `$PATH`  |
+| `awk`, `grep`, `cut`                 | POSIX       | Provided by any standard Linux/macOS environment                                                                                                                                                              |
+
+> **macOS users:** run `brew install bash coreutils gnu-sed iproute2mac` and prepend the GNU tools to your `PATH` as
+> Homebrew instructs. Everything else (`git`, Docker Desktop) installs normally.
+
+## Install
+
+```bash
+# 1. Symlink the CLI
+ln -s "$PWD/bin/sail-worktree" ~/.local/bin/sail-worktree
+
+# 2. Install the Claude Code skill (optional)
+cp -r skills/sail-worktree ~/.claude/skills/
+```
+
+Make sure `~/.local/bin` is on your `$PATH`.
+
+## Commands
+
+| Command                                                    | Description                                                                                                                                                                                                                                                             |
+|------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `create <branch> [--fresh] [--base <ref>] [--no-up]`       | Create a worktree and start its app container. `--fresh` starts from an empty, freshly-migrated database instead of cloning main's data; `--base` sets the git base ref; `--no-up` skips `docker compose up`.                                                           |
+| `cleanup <branch> [--force] [--keep-db] [--delete-branch]` | Stop and remove the worktree container. `--force` skips the uncommitted-changes safety check and force-removes the worktree (and, with `--delete-branch`, force-deletes the branch); `--keep-db` preserves the database; `--delete-branch` also removes the git branch. |
+| `list`                                                     | List all active sail-worktrees.                                                                                                                                                                                                                                         |
+| `ports`                                                    | Print each worktree branch with its assigned app port.                                                                                                                                                                                                                  |
+| `up <branch>`                                              | Start (or restart) the app container for a worktree.                                                                                                                                                                                                                    |
+| `down <branch>`                                            | Stop the app container for a worktree.                                                                                                                                                                                                                                  |
+| `--help`                                                   | Show usage.                                                                                                                                                                                                                                                             |
+| `--version`                                                | Print version.                                                                                                                                                                                                                                                          |
+
+## Environment variables
+
+| Variable               | Default                  | Description                                                                             |
+|------------------------|--------------------------|-----------------------------------------------------------------------------------------|
+| `SWT_WORKTREE_DIR`     | sibling of main checkout | Directory that holds worktree clones.                                                   |
+| `SWT_APP_PORT_BASE`    | `8200`                   | Base port for app containers (each worktree gets base + offset).                        |
+| `SWT_VITE_PORT_BASE`   | `5274`                   | Base port for Vite HMR.                                                                 |
+| `SWT_REVERB_PORT_BASE` | `8090`                   | Base port for Laravel Reverb.                                                           |
+| `SWT_APP_SERVICE`      | `laravel.test`           | Name of the app service in your Sail compose file.                                      |
+| `SWT_COMPOSE_FILE`     | auto-detected            | Compose filename to use (resolved within each checkout dir), overriding auto-detection. |
+| `SWT_NETWORK`          | auto-detected            | Full Docker network name used by the main stack.                                        |
+| `SWT_NETWORK_KEY`      | `sail`                   | Compose network key inside the compose file.                                            |
+| `SWT_MAIN_DIR`         | auto-detected            | Override the main checkout directory.                                                   |
+
+## Operational notes
+
+**Main-stack restart.** If you run `sail down` / `sail up` on the main stack,
+worktree containers lose their network attachment. Run `sail-worktree up <branch>`
+to reconnect each worktree app.
+
+**Frontend.** The worktree container serves the compiled backend; run
+`npm run dev` inside the worktree directory manually to get Vite HMR on the
+assigned Vite port.
+
+**Queue workers, scheduler, Reverb.** These are NOT started automatically. Spin
+them up manually inside the worktree when needed.
+
+**Shared object storage.** All worktrees share the same rustfs/MinIO bucket
+configured by the main stack. Uploads from any worktree land in the same bucket.
+
+**Shared APP_KEY.** Each worktree inherits `APP_KEY` from the main `.env`. If
+you need an isolated key (e.g. to test encryption migrations) copy and edit the
+worktree's `.env` before running `sail-worktree up`.

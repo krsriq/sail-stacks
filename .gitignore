@@ -1,7 +1,8 @@
-# Reference checkouts (not part of this project)
-/laravel-worktrees/
-/sailor/
+/examples/
 /sc-international
 # Editor / tooling
 /.idea/
 /.ai/
+/.claude/
+/.superpowers/
+/docs/
