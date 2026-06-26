@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# sail-worktree — git worktrees for Laravel Sail that share the main stack's infra.
+set -euo pipefail
+
+SWT_VERSION="0.1.0"
+
+# ---------- pure helpers (unit-tested, no Docker) ----------
+# (functions added in later tasks)
+
+# ---------- dispatch ----------
+main() {
+  echo "sail-worktree: not implemented yet" >&2
+  return 1
+}
+
+# Source guard: when sourced by tests, define functions but don't run main.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
