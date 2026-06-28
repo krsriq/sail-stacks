@@ -15,7 +15,9 @@ The repo is a Sail project (a base compose file defines a `laravel.test` / `sail
 
 ## Commands
 - New isolated work: `sail-worktree create <branch>` (add `--fresh` for an empty migrated DB
-  instead of a clone of main's data; `--no-up` to set up without starting).
+  instead of a clone of main's data; `--no-up` to set up without starting; `--no-build` to skip
+  the automatic frontend build). `create` runs `npm run build` so the test suite renders Inertia
+  pages out of the box.
 - Inspect: `sail-worktree list` / `sail-worktree ports`.
 - Park / resume: `sail-worktree down <branch>` / `sail-worktree up <branch>`.
 - Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev <branch>`.
@@ -40,8 +42,9 @@ Before driving the app in a real browser (Playwright, manual UI verification), r
 `sail-worktree dev <branch>` once. It backgrounds the project's `composer dev` (Vite + queue
 + reverb + schedule) inside the container and **returns when Vite is ready** — you do NOT
 manage the process yourself, and it stops automatically on `down`/`cleanup`. Requires a
-`composer dev` script (default in new Laravel). For **test-only** runs that just render
-Inertia pages (no browser), a one-off `./vendor/bin/sail npm run build` is enough instead.
+`composer dev` script (default in new Laravel). For **test-only** runs (no browser) you need
+nothing extra — `create` already built the manifest; only re-run `./vendor/bin/sail npm run build`
+if you change frontend source on the branch.
 
 ## Relay to the user
 Surface the printed app URL. Backend-only worktrees need nothing further; for browser work

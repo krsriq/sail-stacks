@@ -262,7 +262,7 @@ usage() {
 sail-worktree — git worktrees for Laravel Sail that share the main stack's infra.
 
 Usage:
-  sail-worktree create <branch> [--fresh] [--base <ref>] [--no-up]
+  sail-worktree create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]
   sail-worktree cleanup <branch> [--force] [--keep-db] [--delete-branch]
   sail-worktree list
   sail-worktree ports
@@ -279,9 +279,9 @@ EOF
 
 # Command stubs — implemented in later tasks.
 cmd_create() {
-  local branch="" fresh=0 base="" no_up=0
+  local branch="" fresh=0 base="" no_up=0 no_build=0
   while [[ $# -gt 0 ]]; do case "$1" in
-    --fresh) fresh=1;; --no-up) no_up=1;;
+    --fresh) fresh=1;; --no-up) no_up=1;; --no-build) no_build=1;;
     --base) [[ $# -ge 2 ]] || { echo "create: --base needs a <ref>" >&2; return 2; }; base="$2"; shift;;
     -*) echo "create: unknown flag $1" >&2; return 2;;
     *) branch="$1";; esac; shift; done
@@ -363,6 +363,9 @@ cmd_create() {
     echo "  sail-worktree up $branch"
     # cmd_up does not migrate, so for --fresh print the EXACT manual command.
     [[ "$fresh" == 1 ]] && echo "  (cd $wt && ./vendor/bin/sail artisan migrate)"
+    # --no-up skips the asset build (no container); flag it for render/browser tests.
+    [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null \
+      && echo "  (cd $wt && ./vendor/bin/sail npm run build)   # for render/browser tests"
     return 0
   fi
 
@@ -370,11 +373,21 @@ cmd_create() {
   dc_wt "$wt" up -d --no-deps "$appsvc"
   _wait_app_ready "$wt" "$appsvc"
   [[ "$fresh" == 1 ]] && dc_wt "$wt" exec "$appsvc" php artisan migrate --force
+
+  # Build the Vite manifest so the worktree's test suite renders Inertia pages out of the
+  # box — without a manifest (and without a running dev server) the @vite directive throws,
+  # so assertInertia never resolves. One-shot, as the `sail` user (keeps public/build out of
+  # root ownership), and non-fatal: a broken frontend branch shouldn't fail `create`.
+  if [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null; then
+    echo "==> building frontend assets (npm run build)"
+    dc_wt "$wt" exec -u sail "$appsvc" npm run build \
+      || echo "warning: npm run build failed — render/browser tests may need a manual build or 'sail-worktree dev $branch'" >&2
+  fi
   trap - ERR
   echo ""
   echo "Ready:  http://localhost:$app_port"
   echo "Commands (from the worktree): cd $wt && ./vendor/bin/sail <artisan|npm|test|...>"
-  echo "Front end:  (cd $wt && ./vendor/bin/sail npm run dev)   # test-only runs: npm run build once"
+  echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
 }
 
 _wait_app_ready() { # WT_DIR APPSVC

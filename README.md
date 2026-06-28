@@ -51,7 +51,7 @@ Make sure `~/.local/bin` is on your `$PATH`.
 
 | Command                                                    | Description                                                                                                                                                                                                                                                             |
 |------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `create <branch> [--fresh] [--base <ref>] [--no-up]`       | Create a worktree and start its app container. `--fresh` starts from an empty, freshly-migrated database instead of cloning main's data; `--base` sets the git base ref; `--no-up` skips `docker compose up`.                                                           |
+| `create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]` | Create a worktree, start its app container, and run `npm run build` so the test suite renders Inertia pages out of the box. `--fresh` starts from an empty, freshly-migrated database instead of cloning main's data; `--base` sets the git base ref; `--no-up` skips `docker compose up` (and the build); `--no-build` skips just the frontend build. |
 | `cleanup <branch> [--force] [--keep-db] [--delete-branch]` | Stop and remove the worktree container. `--force` skips the uncommitted-changes safety check and force-removes the worktree (and, with `--delete-branch`, force-deletes the branch); `--keep-db` preserves the database; `--delete-branch` also removes the git branch. |
 | `list`                                                     | List all active sail-worktrees.                                                                                                                                                                                                                                         |
 | `ports`                                                    | Print each worktree branch with its assigned app port.                                                                                                                                                                                                                  |
@@ -93,9 +93,14 @@ container and returns once Vite's dev server is ready. It runs detached (you don
 process), logs to `storage/logs/swt-dev.log`, and is torn down by `down`/`cleanup` since it
 lives in the container. **This requires a `composer dev` script** in the project's
 `composer.json` — it's the default in new Laravel apps, but if yours predates it (or removed
-it), add one or start the services manually with `./vendor/bin/sail`. For test-only runs that
-just render Inertia/Vite pages (no browser), a one-off `./vendor/bin/sail npm run build` is
-enough — no dev server needed.
+it), add one or start the services manually with `./vendor/bin/sail`.
+
+**Frontend build at create.** `create` runs `npm run build` (as the `sail` user, non-fatal,
+skipped by `--no-build` or `--no-up`, and only when `package.json` has a `build` script) so the
+manifest exists and the test suite renders Inertia pages immediately — without it the `@vite`
+directive throws and `assertInertia` never resolves. A running dev server (`sail-worktree dev`)
+supersedes the built manifest via `public/hot`, so the two don't conflict. Re-run
+`./vendor/bin/sail npm run build` only if you change frontend source on the branch.
 
 **IDE metadata after cleanup.** If an IDE (e.g. PhpStorm) has the worktrees directory
 indexed, it may re-create the deleted worktree dir with editor metadata (`.idea/`) after
