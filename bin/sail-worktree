@@ -268,6 +268,7 @@ Usage:
   sail-worktree ports
   sail-worktree up <branch>
   sail-worktree down <branch>
+  sail-worktree dev <branch>      # background `composer dev` (vite/queue/reverb) for browser work
   sail-worktree --help | --version
 
 Env overrides: SWT_WORKTREE_DIR, SWT_APP_PORT_BASE (8200), SWT_VITE_PORT_BASE (5274),
@@ -504,12 +505,68 @@ cmd_down() {
   echo "down: $branch"
 }
 
+# Background the project's `composer dev` orchestrator (Vite + queue + reverb + schedule)
+# inside the container, returning once Vite's dev server is ready. Runs detached so it
+# survives this process, logs to a file, and dies with the container (so down/cleanup
+# stop it — no orphans). Intended for browser/Playwright work; backend-only worktrees
+# never need it.
+cmd_dev() {
+  local branch="${1:-}"; [[ -z "$branch" ]] && { echo "dev requires a <branch>" >&2; return 2; }
+  local wt; wt="$(find_worktree_for_branch "$branch")" || { echo "dev: no worktree for $branch" >&2; return 1; }
+  local appsvc app_port vite_port
+  appsvc="${SWT_APP_SERVICE:-laravel.test}"
+  app_port="$(env_get "$wt/.env" APP_PORT)"
+  vite_port="$(env_get "$wt/.env" VITE_PORT)"
+
+  # Requires a composer "dev" script — the orchestrator we background. Default in new
+  # Laravel apps, but not guaranteed, so fail clearly rather than detaching a no-op.
+  if ! grep -q '"dev"[[:space:]]*:' "$wt/composer.json" 2>/dev/null; then
+    echo "dev: no \"dev\" script in $wt/composer.json — add one (default in new Laravel)" >&2
+    echo "  or start services manually with ./vendor/bin/sail." >&2
+    return 1
+  fi
+
+  # Ensure the app container is up first.
+  local slug; slug="$(env_get "$wt/.env" COMPOSE_PROJECT_NAME)"; [[ -z "$slug" ]] && slug="$(swt_slugify "$branch")"
+  if [[ "$(_running "$slug")" != running ]]; then
+    echo "==> starting app container"
+    dc_wt "$wt" up -d --no-deps "$appsvc"
+    _wait_app_ready "$wt" "$appsvc"
+  fi
+
+  # Idempotent guard: Vite writes public/hot when its dev server is up.
+  if [[ -f "$wt/public/hot" ]]; then
+    echo "dev stack already running for $branch (delete $wt/public/hot if it's stale)."
+    echo "  App:  http://localhost:$app_port"
+    echo "  Logs: $wt/storage/logs/swt-dev.log"
+    return 0
+  fi
+
+  echo "==> backgrounding 'composer dev' (vite, queue, reverb, schedule)"
+  # -u sail: run as the app user so output/build files aren't root-owned.
+  dc_wt "$wt" exec -d -u sail "$appsvc" sh -c 'composer dev > storage/logs/swt-dev.log 2>&1'
+
+  local i
+  for i in $(seq 1 60); do [[ -f "$wt/public/hot" ]] && break; sleep 1; done
+  if [[ -f "$wt/public/hot" ]]; then
+    echo ""
+    echo "Dev stack ready."
+    echo "  App:   http://localhost:$app_port"
+    echo "  Vite:  port $vite_port (HMR)"
+    echo "  Logs:  $wt/storage/logs/swt-dev.log"
+    echo "  Stops with 'sail-worktree down $branch' or 'cleanup $branch'."
+  else
+    echo "warning: Vite dev server not ready after 60s — check $wt/storage/logs/swt-dev.log" >&2
+    return 1
+  fi
+}
+
 main() {
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$sub" in
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sail-worktree %s\n' "$SWT_VERSION"; return 0 ;;
-    create|cleanup|list|ports|up|down) "cmd_$sub" "$@" ;;
+    create|cleanup|list|ports|up|down|dev) "cmd_$sub" "$@" ;;
     *) printf 'sail-worktree: unknown command "%s"\n\n' "$sub" >&2; usage >&2; return 2 ;;
   esac
 }

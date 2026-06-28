@@ -57,6 +57,7 @@ Make sure `~/.local/bin` is on your `$PATH`.
 | `ports`                                                    | Print each worktree branch with its assigned app port.                                                                                                                                                                                                                  |
 | `up <branch>`                                              | Start (or restart) the app container for a worktree.                                                                                                                                                                                                                    |
 | `down <branch>`                                            | Stop the app container for a worktree.                                                                                                                                                                                                                                  |
+| `dev <branch>`                                             | Background the project's `composer dev` (Vite HMR + queue + reverb + schedule) inside the container, returning once Vite is ready. Starts the container first if needed. Logs to `storage/logs/swt-dev.log`; stops automatically on `down`/`cleanup`. Requires a `composer dev` script. |
 | `--help`                                                   | Show usage.                                                                                                                                                                                                                                                             |
 | `--version`                                                | Print version.                                                                                                                                                                                                                                                          |
 
@@ -86,17 +87,23 @@ runs exec as the `sail` user. Prefer it over raw `docker compose exec laravel.te
 which runs as **root** and leaves root-owned build/cache files that `cleanup` then has
 to chown away via a throwaway container.
 
-**Frontend.** The worktree container serves the compiled backend; run
-`./vendor/bin/sail npm run dev` inside the worktree directory manually to get Vite HMR
-on the assigned Vite port. For test-only runs that render Inertia/Vite pages, a one-off
-`./vendor/bin/sail npm run build` is enough.
+**Live dev stack (browser/Playwright work).** `sail-worktree dev <branch>` backgrounds the
+project's `composer dev` — Vite HMR, queue worker, reverb, and the scheduler — inside the
+container and returns once Vite's dev server is ready. It runs detached (you don't manage the
+process), logs to `storage/logs/swt-dev.log`, and is torn down by `down`/`cleanup` since it
+lives in the container. **This requires a `composer dev` script** in the project's
+`composer.json` — it's the default in new Laravel apps, but if yours predates it (or removed
+it), add one or start the services manually with `./vendor/bin/sail`. For test-only runs that
+just render Inertia/Vite pages (no browser), a one-off `./vendor/bin/sail npm run build` is
+enough — no dev server needed.
 
 **IDE metadata after cleanup.** If an IDE (e.g. PhpStorm) has the worktrees directory
 indexed, it may re-create the deleted worktree dir with editor metadata (`.idea/`) after
 `cleanup`. Harmless — delete the leftover dir if it bothers you.
 
-**Queue workers, scheduler, Reverb.** These are NOT started automatically. Spin
-them up manually inside the worktree when needed.
+**Queue workers, scheduler, Reverb.** These are NOT started automatically by `create`; use
+`sail-worktree dev` (above) to bring up the full `composer dev` stack, or start individual
+services manually inside the worktree when needed.
 
 **Shared object storage.** All worktrees share the same rustfs/MinIO bucket
 configured by the main stack. Uploads from any worktree land in the same bucket.

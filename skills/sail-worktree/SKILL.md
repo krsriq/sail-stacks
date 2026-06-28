@@ -18,6 +18,7 @@ The repo is a Sail project (a base compose file defines a `laravel.test` / `sail
   instead of a clone of main's data; `--no-up` to set up without starting).
 - Inspect: `sail-worktree list` / `sail-worktree ports`.
 - Park / resume: `sail-worktree down <branch>` / `sail-worktree up <branch>`.
+- Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev <branch>`.
 - Done: `sail-worktree cleanup <branch>` (NEVER `git worktree remove` by hand).
 
 ## If something fails
@@ -34,11 +35,17 @@ no second stack) and runs exec as the `sail` user. **Do not** drive the worktree
 `docker compose exec laravel.test …`: that runs as **root** and leaves root-owned build/cache
 files the host user can't delete, which breaks (and used to silently fake) `cleanup`.
 
+## Browser / Playwright testing
+Before driving the app in a real browser (Playwright, manual UI verification), run
+`sail-worktree dev <branch>` once. It backgrounds the project's `composer dev` (Vite + queue
++ reverb + schedule) inside the container and **returns when Vite is ready** — you do NOT
+manage the process yourself, and it stops automatically on `down`/`cleanup`. Requires a
+`composer dev` script (default in new Laravel). For **test-only** runs that just render
+Inertia pages (no browser), a one-off `./vendor/bin/sail npm run build` is enough instead.
+
 ## Relay to the user
-Surface the printed app URL, and the `npm run dev` reminder (the frontend needs Vite running
-in the worktree). For **test-only** runs that render Inertia/Vite pages, a one-off
-`./vendor/bin/sail npm run build` is enough — no dev server needed. Queue workers, the
-scheduler, and Reverb are not started automatically.
+Surface the printed app URL. Backend-only worktrees need nothing further; for browser work
+point the user (or yourself) at `sail-worktree dev <branch>` above.
 
 ## Example
 ```
