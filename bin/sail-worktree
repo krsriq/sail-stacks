@@ -380,8 +380,13 @@ cmd_create() {
   # root ownership), and non-fatal: a broken frontend branch shouldn't fail `create`.
   if [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null; then
     echo "==> building frontend assets (npm run build)"
-    dc_wt "$wt" exec -u sail "$appsvc" npm run build \
-      || echo "warning: npm run build failed — render/browser tests may need a manual build or 'sail-worktree dev $branch'" >&2
+    # Keep startup quiet: log build output instead of streaming it; only surface it on failure.
+    local buildlog="$wt/storage/logs/swt-build.log"
+    if ! dc_wt "$wt" exec -T -u sail "$appsvc" npm run build >"$buildlog" 2>&1; then
+      echo "warning: npm run build failed (see $buildlog) — render/browser tests may need a" >&2
+      echo "         manual build or 'sail-worktree dev $branch'" >&2
+      tail -n 15 "$buildlog" 2>/dev/null | sed 's/^/    /' >&2 || true
+    fi
   fi
   trap - ERR
   echo ""
