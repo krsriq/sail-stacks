@@ -19,6 +19,12 @@ assert_eq "-f docker-compose.yml -f docker-compose.override.yml " \
 # explicit override via env var
 assert_eq "custom.yml" "$(SWT_COMPOSE_FILE=custom.yml detect_compose_file "$tmp/a")" "env override"
 
+# COMPOSE_FILE env string for the worktree .env (colon-joined, ours last)
+assert_eq "compose.yaml:compose.sail-worktree.yaml" \
+  "$(compose_file_env "$tmp/a")" "compose_file_env, no project override"
+assert_eq "docker-compose.yml:docker-compose.override.yml:compose.sail-worktree.yaml" \
+  "$(compose_file_env "$tmp/b")" "compose_file_env keeps project override"
+
 # no compose file found — compose_flags must fail with status 1
 mkdir -p "$tmp/empty"
 assert_status 1 compose_flags "$tmp/empty" main

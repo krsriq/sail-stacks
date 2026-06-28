@@ -96,6 +96,17 @@ compose_flags() { # DIR KIND(main|wt)
   return 0
 }
 
+# Colon-joined compose list for COMPOSE_FILE in a worktree .env, so a plain
+# `vendor/bin/sail` (which sources .env and lets Docker Compose read COMPOSE_FILE)
+# resolves the worktree override too — instead of booting a second stack.
+compose_file_env() { # DIR -> "base[:override]:compose.sail-worktree.yaml"
+  local dir="$1" base ov out
+  base="$(detect_compose_file "$dir")" || return 1
+  out="$base"
+  if ov="$(detect_project_override "$dir")"; then out="$out:$ov"; fi
+  printf '%s:compose.sail-worktree.yaml' "$out"
+}
+
 render_override() { # NETKEY NET APPSVC INFRA...
   local netkey="$1" net="$2" appsvc="$3"; shift 3
   printf 'networks:\n  %s:\n    external: true\n    name: %s\n' "$netkey" "$net"
@@ -341,13 +352,16 @@ cmd_create() {
   local infra; infra="$(dc_main config --services 2>/dev/null | grep -vxF "$appsvc" || true)"
   render_override "$netkey" "$net" "$appsvc" $infra > "$wt/compose.sail-worktree.yaml"
   gitignore_override "$wt"
+  # Wire COMPOSE_FILE so a plain `vendor/bin/sail` in the worktree uses the override
+  # (and runs exec as the `sail` user, not root — avoiding root-owned files at cleanup).
+  env_set "$wt/.env" COMPOSE_FILE "$(compose_file_env "$wt")"
 
   if [[ "$no_up" == 1 ]]; then
     trap - ERR
     echo "Worktree created (not started). To finish:"
     echo "  sail-worktree up $branch"
     # cmd_up does not migrate, so for --fresh print the EXACT manual command.
-    [[ "$fresh" == 1 ]] && echo "  docker compose $(compose_flags "$wt" wt)exec $appsvc php artisan migrate"
+    [[ "$fresh" == 1 ]] && echo "  (cd $wt && ./vendor/bin/sail artisan migrate)"
     return 0
   fi
 
@@ -358,7 +372,8 @@ cmd_create() {
   trap - ERR
   echo ""
   echo "Ready:  http://localhost:$app_port"
-  echo "Front end:  docker compose $(compose_flags "$wt" wt)exec $appsvc npm run dev"
+  echo "Commands (from the worktree): cd $wt && ./vendor/bin/sail <artisan|npm|test|...>"
+  echo "Front end:  (cd $wt && ./vendor/bin/sail npm run dev)   # test-only runs: npm run build once"
 }
 
 _wait_app_ready() { # WT_DIR APPSVC
@@ -387,9 +402,13 @@ cmd_cleanup() {
     return 1
   fi
 
-  local slug; slug="$(swt_slugify "$branch")"
-  if [[ -f "$wt/compose.sail-worktree.yaml" ]]; then dc_wt "$wt" down --remove-orphans || true
-  else docker rm -f "${slug}-${SWT_APP_SERVICE:-laravel.test}-1" >/dev/null 2>&1 || true; fi
+  local slug appsvc; slug="$(swt_slugify "$branch")"; appsvc="${SWT_APP_SERVICE:-laravel.test}"
+  if [[ -f "$wt/compose.sail-worktree.yaml" ]]; then
+    # Reclaim ownership of anything the container created as root (build output,
+    # generated files, caches) while it's still up, so git can delete the worktree.
+    dc_wt "$wt" exec -T -u root "$appsvc" chown -R "$(id -u):$(id -g)" /var/www/html >/dev/null 2>&1 || true
+    dc_wt "$wt" down --remove-orphans || true
+  else docker rm -f "${slug}-${appsvc}-1" >/dev/null 2>&1 || true; fi
 
   if [[ "$keep_db" == 0 ]]; then
     local newdb maindb
@@ -402,22 +421,40 @@ cmd_cleanup() {
     fi
   fi
 
+  local maindir removed=0; maindir="$(main_checkout_dir)"
   if [[ "$force" == 1 ]]; then
-    git -C "$(main_checkout_dir)" worktree remove --force "$wt" \
-      || echo "warning: could not remove worktree $wt — run 'git worktree prune' to clean up" >&2
+    git -C "$maindir" worktree remove --force "$wt" 2>/dev/null && removed=1
   else
-    git -C "$(main_checkout_dir)" worktree remove "$wt" \
-      || echo "warning: could not remove worktree $wt (uncommitted/locked?) — commit or pass --force, then 'git worktree prune'" >&2
+    git -C "$maindir" worktree remove "$wt" 2>/dev/null && removed=1
+  fi
+
+  # If git still couldn't delete it — typically root-owned files from a raw
+  # `docker compose exec` that ran as root — reclaim ownership via a throwaway
+  # container and finish the job. Degrades cleanly if Docker/busybox is unavailable.
+  if [[ "$removed" == 0 && -d "$wt" ]]; then
+    docker run --rm -v "$wt:/wt" busybox chown -R "$(id -u):$(id -g)" /wt >/dev/null 2>&1 || true
+    if git -C "$maindir" worktree remove --force "$wt" 2>/dev/null; then removed=1
+    elif rm -rf "$wt" 2>/dev/null; then removed=1; git -C "$maindir" worktree prune 2>/dev/null || true; fi
   fi
 
   if [[ "$del_branch" == 1 ]]; then
     if [[ "$force" == 1 ]]; then
-      git -C "$(main_checkout_dir)" branch -D "$branch" || echo "warning: could not delete branch $branch" >&2
+      git -C "$maindir" branch -D "$branch" || echo "warning: could not delete branch $branch" >&2
     else
-      git -C "$(main_checkout_dir)" branch -d "$branch" || echo "warning: branch $branch not deleted (unmerged? re-run cleanup with --force, or delete it manually)" >&2
+      git -C "$maindir" branch -d "$branch" || echo "warning: branch $branch not deleted (unmerged? re-run cleanup with --force, or delete it manually)" >&2
     fi
   fi
-  echo "cleaned up $branch"
+
+  # Report honestly: only claim success if the directory is actually gone.
+  if [[ "$removed" == 1 && ! -d "$wt" ]]; then
+    echo "cleaned up $branch"
+  else
+    echo "cleanup: removed the container and database for $branch, but could NOT delete $wt" >&2
+    echo "  Its files are owned by another user (likely root from a raw 'docker compose exec')." >&2
+    echo "  Finish manually:" >&2
+    echo "    docker run --rm -v \"$(dirname "$wt"):/p\" busybox rm -rf \"/p/$(basename "$wt")\" && git -C \"$maindir\" worktree prune" >&2
+    return 1
+  fi
 }
 _running() { # SLUG -> "running"|"stopped"
   local name="${1}-${SWT_APP_SERVICE:-laravel.test}-1"

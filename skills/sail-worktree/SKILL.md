@@ -27,9 +27,18 @@ The repo is a Sail project (a base compose file defines a `laravel.test` / `sail
 - After the user runs `sail down && sail up -d` on main: run `sail-worktree up <branch>` to
   reconnect the worktree to the recreated network.
 
+## Running commands in the worktree
+From inside the worktree, use `./vendor/bin/sail <artisan|npm|test|...>` — `create` wires
+`COMPOSE_FILE` into the worktree `.env`, so plain `sail` picks up the override (shared network,
+no second stack) and runs exec as the `sail` user. **Do not** drive the worktree with raw
+`docker compose exec laravel.test …`: that runs as **root** and leaves root-owned build/cache
+files the host user can't delete, which breaks (and used to silently fake) `cleanup`.
+
 ## Relay to the user
 Surface the printed app URL, and the `npm run dev` reminder (the frontend needs Vite running
-in the worktree). Queue workers, the scheduler, and Reverb are not started automatically.
+in the worktree). For **test-only** runs that render Inertia/Vite pages, a one-off
+`./vendor/bin/sail npm run build` is enough — no dev server needed. Queue workers, the
+scheduler, and Reverb are not started automatically.
 
 ## Example
 ```
@@ -38,5 +47,6 @@ $ sail-worktree create payments-refactor
 ==> cloning data from myapp
 ==> starting app container
 Ready:  http://localhost:8200
-Front end:  docker compose -f compose.yaml -f compose.sail-worktree.yaml exec laravel.test npm run dev
+Commands (from the worktree): cd .../myapp-trees/payments_refactor && ./vendor/bin/sail artisan test
+Front end:  (cd .../myapp-trees/payments_refactor && ./vendor/bin/sail npm run dev)
 ```

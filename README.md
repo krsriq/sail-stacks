@@ -80,9 +80,20 @@ Make sure `~/.local/bin` is on your `$PATH`.
 worktree containers lose their network attachment. Run `sail-worktree up <branch>`
 to reconnect each worktree app.
 
+**Running commands.** `create` writes `COMPOSE_FILE` into the worktree `.env`, so
+`./vendor/bin/sail …` inside the worktree resolves the override (shared network) and
+runs exec as the `sail` user. Prefer it over raw `docker compose exec laravel.test …`,
+which runs as **root** and leaves root-owned build/cache files that `cleanup` then has
+to chown away via a throwaway container.
+
 **Frontend.** The worktree container serves the compiled backend; run
-`npm run dev` inside the worktree directory manually to get Vite HMR on the
-assigned Vite port.
+`./vendor/bin/sail npm run dev` inside the worktree directory manually to get Vite HMR
+on the assigned Vite port. For test-only runs that render Inertia/Vite pages, a one-off
+`./vendor/bin/sail npm run build` is enough.
+
+**IDE metadata after cleanup.** If an IDE (e.g. PhpStorm) has the worktrees directory
+indexed, it may re-create the deleted worktree dir with editor metadata (`.idea/`) after
+`cleanup`. Harmless — delete the leftover dir if it bothers you.
 
 **Queue workers, scheduler, Reverb.** These are NOT started automatically. Spin
 them up manually inside the worktree when needed.
