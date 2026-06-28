@@ -52,7 +52,9 @@ Make sure `~/.local/bin` is on your `$PATH`.
 | Command                                                    | Description                                                                                                                                                                                                                                                             |
 |------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]` | Create a worktree, start its app container, and run `npm run build` so the test suite renders Inertia pages out of the box. `--fresh` starts from an empty, freshly-migrated database instead of cloning main's data; `--base` sets the git base ref; `--no-up` skips `docker compose up` (and the build); `--no-build` skips just the frontend build. |
-| `cleanup <branch> [--force] [--keep-db] [--delete-branch]` | Stop and remove the worktree container. `--force` skips the uncommitted-changes safety check and force-removes the worktree (and, with `--delete-branch`, force-deletes the branch); `--keep-db` preserves the database; `--delete-branch` also removes the git branch. |
+| `adopt [--fresh] [--no-up] [--no-build]`                   | Wire the Sail infra (DB, ports, `COMPOSE_FILE`, compose override, frontend build, container up) onto the worktree you're **currently in** — everything `create` does except adding the git worktree. For the harness flow where the worktree was created and entered by `EnterWorktree`. Flags match `create`. Pair with `teardown`. |
+| `cleanup <branch> [--force] [--keep-db] [--delete-branch]` | Stop and remove the worktree container, drop its DB, and remove the git worktree. `--force` skips the uncommitted-changes safety check and force-removes the worktree (and, with `--delete-branch`, force-deletes the branch); `--keep-db` preserves the database; `--delete-branch` also removes the git branch. |
+| `teardown [<branch>] [--keep-db]`                          | Tear down a worktree's Sail infra (container + database) **without** removing the git worktree — the counterpart to `adopt`, leaving worktree removal to `ExitWorktree`. Defaults to the worktree you're in; `--keep-db` preserves the database. Run it before removing the worktree. |
 | `list`                                                     | List all active sail-worktrees.                                                                                                                                                                                                                                         |
 | `ports`                                                    | Print each worktree branch with its assigned app port.                                                                                                                                                                                                                  |
 | `up <branch>`                                              | Start (or restart) the app container for a worktree.                                                                                                                                                                                                                    |
@@ -60,6 +62,23 @@ Make sure `~/.local/bin` is on your `$PATH`.
 | `dev <branch>`                                             | Background the project's `composer dev` (Vite HMR + queue + reverb + schedule) inside the container, returning once Vite is ready. Starts the container first if needed. Logs to `storage/logs/swt-dev.log`; stops automatically on `down`/`cleanup`. Requires a `composer dev` script. |
 | `--help`                                                   | Show usage.                                                                                                                                                                                                                                                             |
 | `--version`                                                | Print version.                                                                                                                                                                                                                                                          |
+
+## Two setup flows: `create` vs. `adopt`
+
+`create` and `adopt` do the same Sail wiring (per-worktree DB, ports, `COMPOSE_FILE`, compose
+override, frontend build, container up) — they differ only in **who makes the git worktree**:
+
+- **Standalone — `create` / `cleanup`.** The CLI adds the git worktree (in a sibling
+  `<project>-trees/` dir) and removes it. Use this for plain CLI work. Because the CLI can't move
+  your shell, `cd` into the printed worktree afterward, and `cd` back out before `cleanup`.
+- **Harness — `adopt` / `teardown`.** When an agent drives this in a session with a worktree
+  harness, let the harness create *and enter* the worktree (so the session's cwd, git context, and
+  editor `@`-mention all become worktree-scoped, with the conversation preserved), then run `adopt`
+  inside it to wire the Sail infra. When done, `teardown` (container + DB), then let the harness
+  remove the worktree. **Order matters: `teardown` before the worktree is removed**, so root-owned
+  files are reclaimed while the container is still up.
+
+Both leave the other's territory alone: `adopt`/`teardown` never call `git worktree add/remove`.
 
 ## Environment variables
 

@@ -275,7 +275,9 @@ sail-worktree — git worktrees for Laravel Sail that share the main stack's inf
 
 Usage:
   sail-worktree create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]
+  sail-worktree adopt [--fresh] [--no-up] [--no-build]   # wire Sail infra onto the CURRENT worktree
   sail-worktree cleanup <branch> [--force] [--keep-db] [--delete-branch]
+  sail-worktree teardown [<branch>] [--keep-db]          # tear down infra; leave the git worktree
   sail-worktree list
   sail-worktree ports
   sail-worktree up <branch>
@@ -283,13 +285,96 @@ Usage:
   sail-worktree dev <branch>      # background `composer dev` (vite/queue/reverb) for browser work
   sail-worktree --help | --version
 
+For the harness flow (keep the conversation, get worktree-rooted @-mention): let the agent
+create+enter the worktree (EnterWorktree), then 'adopt' here; 'teardown' + ExitWorktree to finish.
+'create'/'cleanup' are the standalone path (CLI makes and removes its own worktree).
+
 Env overrides: SWT_WORKTREE_DIR, SWT_APP_PORT_BASE (8200), SWT_VITE_PORT_BASE (5274),
   SWT_REVERB_PORT_BASE (8090), SWT_APP_SERVICE (laravel.test), SWT_COMPOSE_FILE,
   SWT_NETWORK, SWT_NETWORK_KEY (sail).
 EOF
 }
 
-# Command stubs — implemented in later tasks.
+# Surface a non-fatal warning if the project's compose forwards Reverb via the overloaded
+# REVERB_SERVER_PORT shape instead of FORWARD_REVERB_PORT (see set_reverb_env for the rationale).
+warn_reverb_forward() { # WT
+  local wt="$1" basecompose
+  basecompose="$(detect_compose_file "$wt" 2>/dev/null || true)"
+  [[ -n "$basecompose" ]] || return 0
+  grep -q 'REVERB_SERVER_PORT' "$wt/$basecompose" 2>/dev/null || return 0
+  grep -q 'FORWARD_REVERB_PORT' "$wt/$basecompose" 2>/dev/null && return 0
+  echo "warning: $basecompose forwards Reverb via \${REVERB_SERVER_PORT} — websockets/real-time" >&2
+  echo "         won't work in worktrees (worktree pages would cross-subscribe to the main stack)." >&2
+  echo "         Change that ports line to '\${FORWARD_REVERB_PORT:-8080}:8080' to match your" >&2
+  echo "         FORWARD_DB_PORT/FORWARD_MAILPIT_PORT convention." >&2
+}
+
+# Wire per-worktree identity, env, data, and the compose override onto an existing worktree
+# directory. Shared by `create` (which adds the worktree first) and `adopt` (the worktree was
+# created and entered by the harness). The caller computes slug/newdb and runs preflight.
+wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FRESH
+  local wt="$1" branch="$2" maindir="$3" slug="$4" newdb="$5" maindb="$6" appsvc="$7" netkey="$8" net="$9" fresh="${10}"
+  cp "$maindir/.env" "$wt/.env"
+  local app_port vite_port reverb_port
+  app_port="$(allocate_port APP_PORT "${SWT_APP_PORT_BASE:-8200}")"
+  vite_port="$(allocate_port VITE_PORT "${SWT_VITE_PORT_BASE:-5274}")"
+  reverb_port="$(allocate_port FORWARD_REVERB_PORT "${SWT_REVERB_PORT_BASE:-8090}")"
+  env_set "$wt/.env" COMPOSE_PROJECT_NAME "$slug"
+  env_set "$wt/.env" APP_PORT "$app_port"
+  env_set "$wt/.env" VITE_PORT "$vite_port"
+  set_reverb_env "$wt/.env" "$reverb_port"
+  env_set "$wt/.env" APP_URL "http://localhost:$app_port"
+  env_set "$wt/.env" DB_DATABASE "$newdb"
+  env_set "$wt/.env" REDIS_PREFIX "${slug}_"
+  env_set "$wt/.env" CACHE_PREFIX "$slug"
+  env_set "$wt/.env" REDIS_QUEUE "$slug"
+  # Conditional: only adjust Sanctum if the project uses it.
+  if [[ -n "$(env_get "$wt/.env" SANCTUM_STATEFUL_DOMAINS)" ]]; then
+    env_set "$wt/.env" SANCTUM_STATEFUL_DOMAINS \
+      "$(env_get "$wt/.env" SANCTUM_STATEFUL_DOMAINS),localhost:$app_port"
+  fi
+
+  echo "==> copying vendor/ and node_modules/"
+  cp -a "$maindir/vendor" "$wt/vendor" 2>/dev/null || true
+  cp -a "$maindir/node_modules" "$wt/node_modules" 2>/dev/null || true
+  mkdir -p "$wt"/storage/framework/{cache,sessions,views} "$wt"/storage/logs "$wt"/bootstrap/cache
+
+  echo "==> creating database $newdb"
+  db_create "$newdb"
+  if [[ "$fresh" == 0 ]]; then echo "==> cloning data from $maindb"; db_clone "$maindb" "$newdb"; fi
+
+  # Worktree override: external network + disabled infra.
+  local infra; infra="$(dc_main config --services 2>/dev/null | grep -vxF "$appsvc" || true)"
+  render_override "$netkey" "$net" "$appsvc" $infra > "$wt/compose.sail-worktree.yaml"
+  gitignore_override "$wt"
+  # Wire COMPOSE_FILE so a plain `vendor/bin/sail` in the worktree uses the override
+  # (and runs exec as the `sail` user, not root — avoiding root-owned files at cleanup).
+  env_set "$wt/.env" COMPOSE_FILE "$(compose_file_env "$wt")"
+
+  warn_reverb_forward "$wt"
+}
+
+# Boot the worktree's app container: start it, wait for readiness, migrate (when --fresh), and
+# build the Vite manifest so the test suite renders Inertia pages out of the box. Build output
+# is logged and only surfaced on failure (keeps startup quiet); a broken frontend won't fail.
+start_worktree_app() { # WT BRANCH APPSVC FRESH NO_BUILD
+  local wt="$1" branch="$2" appsvc="$3" fresh="$4" no_build="$5"
+  echo "==> starting app container"
+  dc_wt "$wt" up -d --no-deps "$appsvc"
+  _wait_app_ready "$wt" "$appsvc"
+  [[ "$fresh" == 1 ]] && dc_wt "$wt" exec "$appsvc" php artisan migrate --force
+
+  if [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null; then
+    echo "==> building frontend assets (npm run build)"
+    local buildlog="$wt/storage/logs/swt-build.log"
+    if ! dc_wt "$wt" exec -T -u sail "$appsvc" npm run build >"$buildlog" 2>&1; then
+      echo "warning: npm run build failed (see $buildlog) — render/browser tests may need a" >&2
+      echo "         manual build or 'sail-worktree dev $branch'" >&2
+      tail -n 15 "$buildlog" 2>/dev/null | sed 's/^/    /' >&2 || true
+    fi
+  fi
+}
+
 cmd_create() {
   local branch="" fresh=0 base="" no_up=0 no_build=0
   while [[ $# -gt 0 ]]; do case "$1" in
@@ -332,57 +417,7 @@ cmd_create() {
   if [[ "$exists" == 1 ]]; then git -C "$maindir" worktree add "$wt" "$branch"
   else git -C "$maindir" worktree add -b "$branch" "$wt" "${base:-HEAD}"; fi
 
-  cp "$maindir/.env" "$wt/.env"
-  local app_port vite_port reverb_port
-  app_port="$(allocate_port APP_PORT "${SWT_APP_PORT_BASE:-8200}")"
-  vite_port="$(allocate_port VITE_PORT "${SWT_VITE_PORT_BASE:-5274}")"
-  reverb_port="$(allocate_port FORWARD_REVERB_PORT "${SWT_REVERB_PORT_BASE:-8090}")"
-  env_set "$wt/.env" COMPOSE_PROJECT_NAME "$slug"
-  env_set "$wt/.env" APP_PORT "$app_port"
-  env_set "$wt/.env" VITE_PORT "$vite_port"
-  set_reverb_env "$wt/.env" "$reverb_port"
-  env_set "$wt/.env" APP_URL "http://localhost:$app_port"
-  env_set "$wt/.env" DB_DATABASE "$newdb"
-  env_set "$wt/.env" REDIS_PREFIX "${slug}_"
-  env_set "$wt/.env" CACHE_PREFIX "$slug"
-  env_set "$wt/.env" REDIS_QUEUE "$slug"
-  # Conditional: only adjust Sanctum if the project uses it.
-  if [[ -n "$(env_get "$wt/.env" SANCTUM_STATEFUL_DOMAINS)" ]]; then
-    env_set "$wt/.env" SANCTUM_STATEFUL_DOMAINS \
-      "$(env_get "$wt/.env" SANCTUM_STATEFUL_DOMAINS),localhost:$app_port"
-  fi
-
-  echo "==> copying vendor/ and node_modules/"
-  cp -a "$maindir/vendor" "$wt/vendor" 2>/dev/null || true
-  cp -a "$maindir/node_modules" "$wt/node_modules" 2>/dev/null || true
-  mkdir -p "$wt"/storage/framework/{cache,sessions,views} "$wt"/storage/logs "$wt"/bootstrap/cache
-
-  echo "==> creating database $newdb"
-  db_create "$newdb"
-  if [[ "$fresh" == 0 ]]; then echo "==> cloning data from $maindb"; db_clone "$maindb" "$newdb"; fi
-
-  # Worktree override: external network + disabled infra.
-  local infra; infra="$(dc_main config --services 2>/dev/null | grep -vxF "$appsvc" || true)"
-  render_override "$netkey" "$net" "$appsvc" $infra > "$wt/compose.sail-worktree.yaml"
-  gitignore_override "$wt"
-  # Wire COMPOSE_FILE so a plain `vendor/bin/sail` in the worktree uses the override
-  # (and runs exec as the `sail` user, not root — avoiding root-owned files at cleanup).
-  env_set "$wt/.env" COMPOSE_FILE "$(compose_file_env "$wt")"
-
-  # Real-time sanity check. The worktree remaps Reverb's HOST-forward via FORWARD_REVERB_PORT,
-  # which only takes effect if the project's compose forwards the host side through that var.
-  # The legacy '${REVERB_SERVER_PORT:-8080}:8080' shape overloads the bind port and can't be
-  # remapped per worktree (the override can't fix it — Compose appends ports lists, never
-  # replaces). Warn loudly but don't fail; backend tests are unaffected.
-  local basecompose; basecompose="$(detect_compose_file "$wt" 2>/dev/null || true)"
-  if [[ -n "$basecompose" ]] \
-     && grep -q 'REVERB_SERVER_PORT' "$wt/$basecompose" 2>/dev/null \
-     && ! grep -q 'FORWARD_REVERB_PORT' "$wt/$basecompose" 2>/dev/null; then
-    echo "warning: $basecompose forwards Reverb via \${REVERB_SERVER_PORT} — websockets/real-time" >&2
-    echo "         won't work in worktrees (worktree pages would cross-subscribe to the main stack)." >&2
-    echo "         Change that ports line to '\${FORWARD_REVERB_PORT:-8080}:8080' to match your" >&2
-    echo "         FORWARD_DB_PORT/FORWARD_MAILPIT_PORT convention." >&2
-  fi
+  wire_worktree_env "$wt" "$branch" "$maindir" "$slug" "$newdb" "$maindb" "$appsvc" "$netkey" "$net" "$fresh"
 
   if [[ "$no_up" == 1 ]]; then
     trap - ERR
@@ -397,33 +432,76 @@ cmd_create() {
     return 0
   fi
 
-  echo "==> starting app container"
-  dc_wt "$wt" up -d --no-deps "$appsvc"
-  _wait_app_ready "$wt" "$appsvc"
-  [[ "$fresh" == 1 ]] && dc_wt "$wt" exec "$appsvc" php artisan migrate --force
-
-  # Build the Vite manifest so the worktree's test suite renders Inertia pages out of the
-  # box — without a manifest (and without a running dev server) the @vite directive throws,
-  # so assertInertia never resolves. One-shot, as the `sail` user (keeps public/build out of
-  # root ownership), and non-fatal: a broken frontend branch shouldn't fail `create`.
-  if [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null; then
-    echo "==> building frontend assets (npm run build)"
-    # Keep startup quiet: log build output instead of streaming it; only surface it on failure.
-    local buildlog="$wt/storage/logs/swt-build.log"
-    if ! dc_wt "$wt" exec -T -u sail "$appsvc" npm run build >"$buildlog" 2>&1; then
-      echo "warning: npm run build failed (see $buildlog) — render/browser tests may need a" >&2
-      echo "         manual build or 'sail-worktree dev $branch'" >&2
-      tail -n 15 "$buildlog" 2>/dev/null | sed 's/^/    /' >&2 || true
-    fi
-  fi
+  start_worktree_app "$wt" "$branch" "$appsvc" "$fresh" "$no_build"
   trap - ERR
   echo ""
-  echo "Ready:  http://localhost:$app_port"
+  echo "Ready:  http://localhost:$(env_get "$wt/.env" APP_PORT)"
   echo "Work from here now:  cd $wt"
   echo "  Make this your working dir for the rest of the task — write plans, edit files, and run"
   echo "  ./vendor/bin/sail <artisan|npm|test|...> here, NOT in the main checkout. (cd back to the"
   echo "  main checkout before 'sail-worktree cleanup $branch'.)"
   echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
+}
+
+# Wire Sail infra onto the worktree you're standing in — for the harness flow where the
+# worktree was created and entered by EnterWorktree (so the session's cwd, @-mention scope,
+# and git context are already the worktree). Does everything `create` does EXCEPT add the
+# git worktree. Run from inside the target worktree; tear down later with `teardown`.
+cmd_adopt() {
+  local fresh=0 no_up=0 no_build=0
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --fresh) fresh=1;; --no-up) no_up=1;; --no-build) no_build=1;;
+    -*) echo "adopt: unknown flag $1" >&2; return 2;;
+    *) echo "adopt: unexpected argument '$1' — adopt wires the CURRENT worktree (no <branch>)." >&2; return 2;;
+  esac; shift; done
+
+  local maindir wt branch slug appsvc netkey maindb newdb net
+  maindir="$(main_checkout_dir)" || { echo "adopt: could not determine main checkout (run inside a Sail project)" >&2; return 1; }
+  wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "adopt: not inside a git worktree" >&2; return 1; }
+  if [[ "$wt" == "$maindir" ]]; then
+    echo "adopt: this is the main checkout, not a worktree. Enter a worktree first" >&2
+    echo "  (the harness 'EnterWorktree', or 'git worktree add'), then run adopt there." >&2
+    return 1
+  fi
+  if [[ -f "$wt/compose.sail-worktree.yaml" ]]; then
+    echo "adopt: $wt is already wired (compose.sail-worktree.yaml present) — nothing to do." >&2
+    return 1
+  fi
+  branch="$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  [[ -z "$branch" || "$branch" == HEAD ]] && { echo "adopt: worktree is on a detached HEAD — check out a branch first" >&2; return 1; }
+
+  assert_mysql_engine
+  appsvc="${SWT_APP_SERVICE:-laravel.test}"
+  netkey="${SWT_NETWORK_KEY:-sail}"
+  slug="$(swt_slugify "$branch")"
+  maindb="$(env_get "$maindir/.env" DB_DATABASE)"
+  newdb="$(swt_db_name "$maindb" "$slug" "$branch")"
+
+  # Preflight (the worktree already exists; check network, MySQL, and DB collision).
+  net="$(resolve_network)" || return 1
+  db_exec_sql "SELECT 1;" >/dev/null 2>&1 || { echo "adopt: MySQL unreachable (is 'sail up -d' running in main?)" >&2; return 1; }
+  if db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$newdb';" 2>/dev/null | grep -qxF "$newdb"; then
+    echo "adopt: database '$newdb' already exists — drop it or pick another branch." >&2; return 1
+  fi
+
+  trap 'echo "adopt failed mid-flow. To recover: run '\''sail-worktree teardown'\'' in this worktree." >&2' ERR
+  echo "==> wiring Sail infra onto $wt (branch $branch)"
+  wire_worktree_env "$wt" "$branch" "$maindir" "$slug" "$newdb" "$maindb" "$appsvc" "$netkey" "$net" "$fresh"
+
+  if [[ "$no_up" == 1 ]]; then
+    trap - ERR
+    echo "Worktree wired (not started). Boot it with: sail-worktree up $branch"
+    [[ "$fresh" == 1 ]] && echo "  (then ./vendor/bin/sail artisan migrate)"
+    return 0
+  fi
+
+  start_worktree_app "$wt" "$branch" "$appsvc" "$fresh" "$no_build"
+  trap - ERR
+  echo ""
+  echo "Ready:  http://localhost:$(env_get "$wt/.env" APP_PORT)"
+  echo "You're already in the worktree — run ./vendor/bin/sail <artisan|npm|test|...> here."
+  echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
+  echo "Done?  Run 'sail-worktree teardown' here, then remove the worktree (ExitWorktree)."
 }
 
 _wait_app_ready() { # WT_DIR APPSVC
@@ -433,6 +511,33 @@ _wait_app_ready() { # WT_DIR APPSVC
     sleep 1
   done
   echo "warning: app container not ready after 30s" >&2
+}
+
+# Stop the worktree's app container and drop its per-worktree DB, reclaiming any root-owned
+# files first so the directory can later be deleted. Does NOT touch the git worktree. Shared
+# by `cleanup` (which then removes the worktree) and `teardown` (which leaves removal to the
+# harness). KEEP_DB=1 preserves the database.
+_teardown_infra() { # WT BRANCH KEEP_DB
+  local wt="$1" branch="$2" keep_db="$3" slug appsvc
+  appsvc="${SWT_APP_SERVICE:-laravel.test}"
+  slug="$(env_get "$wt/.env" COMPOSE_PROJECT_NAME || true)"; [[ -z "$slug" ]] && slug="$(swt_slugify "$branch")"
+  if [[ -f "$wt/compose.sail-worktree.yaml" ]]; then
+    # Reclaim ownership of anything the container created as root (build output, caches)
+    # while it's still up, so the dir can be deleted afterward.
+    dc_wt "$wt" exec -T -u root "$appsvc" chown -R "$(id -u):$(id -g)" /var/www/html >/dev/null 2>&1 || true
+    dc_wt "$wt" down --remove-orphans || true
+  else docker rm -f "${slug}-${appsvc}-1" >/dev/null 2>&1 || true; fi
+
+  if [[ "$keep_db" == 0 ]]; then
+    local newdb maindb
+    newdb="$(env_get "$wt/.env" DB_DATABASE || true)"
+    maindb="$(env_get "$(_main_env)" DB_DATABASE || true)"
+    if [[ -n "$newdb" && "$newdb" == "$maindb" ]]; then
+      echo "  worktree DB_DATABASE ($newdb) matches the main database — refusing to drop it (interrupted create?)." >&2
+    elif [[ -n "$newdb" ]]; then
+      db_drop "$newdb" || echo "warning: could not drop DB $newdb (MySQL unreachable?)" >&2
+    fi
+  fi
 }
 
 cmd_cleanup() {
@@ -452,24 +557,7 @@ cmd_cleanup() {
     return 1
   fi
 
-  local slug appsvc; slug="$(swt_slugify "$branch")"; appsvc="${SWT_APP_SERVICE:-laravel.test}"
-  if [[ -f "$wt/compose.sail-worktree.yaml" ]]; then
-    # Reclaim ownership of anything the container created as root (build output,
-    # generated files, caches) while it's still up, so git can delete the worktree.
-    dc_wt "$wt" exec -T -u root "$appsvc" chown -R "$(id -u):$(id -g)" /var/www/html >/dev/null 2>&1 || true
-    dc_wt "$wt" down --remove-orphans || true
-  else docker rm -f "${slug}-${appsvc}-1" >/dev/null 2>&1 || true; fi
-
-  if [[ "$keep_db" == 0 ]]; then
-    local newdb maindb
-    newdb="$(env_get "$wt/.env" DB_DATABASE || true)"
-    maindb="$(env_get "$(_main_env)" DB_DATABASE || true)"
-    if [[ -n "$newdb" && "$newdb" == "$maindb" ]]; then
-      echo "cleanup: worktree DB_DATABASE ($newdb) matches the main database — refusing to drop it (interrupted create?). Skipping DB drop." >&2
-    elif [[ -n "$newdb" ]]; then
-      db_drop "$newdb" || echo "warning: could not drop DB $newdb (MySQL unreachable?)" >&2
-    fi
-  fi
+  _teardown_infra "$wt" "$branch" "$keep_db"
 
   local maindir removed=0; maindir="$(main_checkout_dir)"
   if [[ "$force" == 1 ]]; then
@@ -506,6 +594,33 @@ cmd_cleanup() {
     return 1
   fi
 }
+
+# Tear down a worktree's Sail infra (container + database) WITHOUT removing the git worktree —
+# the counterpart to `adopt` for the harness flow, where ExitWorktree owns worktree removal.
+# Run from inside the worktree, or pass a <branch>. Must run BEFORE ExitWorktree so root-owned
+# files are reclaimed while the container is still up (otherwise removal can be blocked).
+cmd_teardown() {
+  local branch="" keep_db=0
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --keep-db) keep_db=1;;
+    -*) echo "teardown: unknown flag $1" >&2; return 2;;
+    *) branch="$1";; esac; shift; done
+
+  local maindir wt; maindir="$(main_checkout_dir)" || { echo "teardown: could not determine main checkout" >&2; return 1; }
+  if [[ -n "$branch" ]]; then
+    wt="$(find_worktree_for_branch "$branch")" || { echo "teardown: no worktree for branch $branch" >&2; return 1; }
+  else
+    wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "teardown: not inside a git worktree (pass a <branch>)" >&2; return 1; }
+    branch="$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  fi
+  [[ "$wt" == "$maindir" ]] && { echo "teardown: refusing to tear down the main checkout" >&2; return 1; }
+
+  _teardown_infra "$wt" "$branch" "$keep_db"
+  echo "torn down Sail infra for ${branch:-$wt} (container$([[ "$keep_db" == 0 ]] && echo " + database"))."
+  echo "  The git worktree is left in place — remove it with the harness (ExitWorktree),"
+  echo "  or 'sail-worktree cleanup $branch' if it was made by 'create'."
+}
+
 _running() { # SLUG -> "running"|"stopped"
   local name="${1}-${SWT_APP_SERVICE:-laravel.test}-1"
   if docker ps --filter "name=${1}-${SWT_APP_SERVICE:-laravel.test}" --format '{{.Names}}' \
@@ -615,7 +730,7 @@ main() {
   case "$sub" in
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sail-worktree %s\n' "$SWT_VERSION"; return 0 ;;
-    create|cleanup|list|ports|up|down|dev) "cmd_$sub" "$@" ;;
+    create|adopt|cleanup|teardown|list|ports|up|down|dev) "cmd_$sub" "$@" ;;
     *) printf 'sail-worktree: unknown command "%s"\n\n' "$sub" >&2; usage >&2; return 2 ;;
   esac
 }

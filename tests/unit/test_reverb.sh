@@ -16,4 +16,17 @@ set_reverb_env "$g" 8092
 assert_eq 8092 "$(env_get "$g" FORWARD_REVERB_PORT)" "forward port set (no vite reverb)"
 assert_eq ''   "$(env_get "$g" VITE_REVERB_PORT)"    "VITE_REVERB_PORT not created when absent"
 
+# warn_reverb_forward: warn on the legacy REVERB_SERVER_PORT forward, stay quiet otherwise.
+legacy="$tmp/legacy"; mkdir -p "$legacy"
+printf 'services:\n  laravel.test:\n    ports:\n      - "${REVERB_SERVER_PORT:-8080}:8080"\n' > "$legacy/compose.yaml"
+assert_contains "$(warn_reverb_forward "$legacy" 2>&1 >/dev/null)" "FORWARD_REVERB_PORT" "warns on legacy reverb forward shape"
+
+fwd="$tmp/forwarded"; mkdir -p "$fwd"
+printf 'services:\n  laravel.test:\n    ports:\n      - "${FORWARD_REVERB_PORT:-8080}:8080"\n' > "$fwd/compose.yaml"
+assert_eq '' "$(warn_reverb_forward "$fwd" 2>&1 >/dev/null)" "quiet when compose already uses FORWARD_REVERB_PORT"
+
+none="$tmp/noreverb"; mkdir -p "$none"
+printf 'services:\n  laravel.test:\n    ports:\n      - "${APP_PORT:-80}:80"\n' > "$none/compose.yaml"
+assert_eq '' "$(warn_reverb_forward "$none" 2>&1 >/dev/null)" "quiet when project has no reverb forward"
+
 rm -rf "$tmp"
