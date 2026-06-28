@@ -46,6 +46,12 @@ manage the process yourself, and it stops automatically on `down`/`cleanup`. Req
 nothing extra — `create` already built the manifest; only re-run `./vendor/bin/sail npm run build`
 if you change frontend source on the branch.
 
+If `create` warns that `compose.yaml` forwards Reverb via `${REVERB_SERVER_PORT}`, **surface
+that to the user**: websockets/real-time won't work in the worktree (its pages cross-subscribe
+to the main stack) until the project's compose forwards Reverb via `'${FORWARD_REVERB_PORT:-8080}:8080'`
+instead. It's a one-line project change the tool can't make automatically. Backend tests are
+unaffected.
+
 ## Relay to the user
 Surface the printed app URL. Backend-only worktrees need nothing further; for browser work
 point the user (or yourself) at `sail-worktree dev <branch>` above.

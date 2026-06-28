@@ -110,6 +110,24 @@ indexed, it may re-create the deleted worktree dir with editor metadata (`.idea/
 `sail-worktree dev` (above) to bring up the full `composer dev` stack, or start individual
 services manually inside the worktree when needed.
 
+**Reverb / websockets convention.** For real-time to work in a worktree, the project's
+`compose.yaml` must forward Reverb through a dedicated host-side variable:
+
+```yaml
+- '${FORWARD_REVERB_PORT:-8080}:8080'
+```
+
+— the same `FORWARD_*` shape Sail already uses for `FORWARD_DB_PORT`,
+`FORWARD_MAILPIT_PORT`, etc. `create` then sets only `FORWARD_REVERB_PORT` (a unique
+host port) and `VITE_REVERB_PORT` (so the browser hits that host port), while
+`REVERB_SERVER_PORT`/`REVERB_PORT` stay at `8080` for the in-container bind and publisher.
+If your compose still forwards Reverb via `${REVERB_SERVER_PORT}:8080`, that single
+variable is overloaded — it's both the host-forward and the container bind, which can't
+differ per worktree — so the worktree's pages would silently cross-subscribe to the **main**
+stack's Reverb. `create` detects this shape and prints a warning; the override file can't fix
+it (Compose appends `ports` lists rather than replacing), so the one-line compose change is
+required. Backend tests are unaffected either way.
+
 **Shared object storage.** All worktrees share the same rustfs/MinIO bucket
 configured by the main stack. Uploads from any worktree land in the same bucket.
 

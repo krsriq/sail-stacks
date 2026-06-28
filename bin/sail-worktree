@@ -159,6 +159,18 @@ allocate_port() { # KEY BASE
   printf '%s' "$cand"
 }
 
+# Point a worktree's Reverb at a per-worktree HOST-forward port while leaving the in-container
+# bind/publish on 8080. Only FORWARD_REVERB_PORT (the compose host side) and the browser-facing
+# VITE_REVERB_PORT change; REVERB_SERVER_PORT/REVERB_PORT stay as cloned from main so the
+# forward's hardcoded :8080 target and the in-container publisher still agree. VITE_REVERB_PORT
+# is only rewritten when the project already defines it (skip non-Reverb projects). See create().
+set_reverb_env() { # ENV_FILE FORWARD_PORT
+  local env="$1" port="$2"
+  env_set "$env" FORWARD_REVERB_PORT "$port"
+  [[ -n "$(env_get "$env" VITE_REVERB_PORT)" ]] && env_set "$env" VITE_REVERB_PORT "$port"
+  return 0
+}
+
 gitignore_override() { # WT_DIR
   local gi="$1/.gitignore"
   grep -qxF 'compose.sail-worktree.yaml' "$gi" 2>/dev/null \
@@ -324,11 +336,11 @@ cmd_create() {
   local app_port vite_port reverb_port
   app_port="$(allocate_port APP_PORT "${SWT_APP_PORT_BASE:-8200}")"
   vite_port="$(allocate_port VITE_PORT "${SWT_VITE_PORT_BASE:-5274}")"
-  reverb_port="$(allocate_port REVERB_SERVER_PORT "${SWT_REVERB_PORT_BASE:-8090}")"
+  reverb_port="$(allocate_port FORWARD_REVERB_PORT "${SWT_REVERB_PORT_BASE:-8090}")"
   env_set "$wt/.env" COMPOSE_PROJECT_NAME "$slug"
   env_set "$wt/.env" APP_PORT "$app_port"
   env_set "$wt/.env" VITE_PORT "$vite_port"
-  env_set "$wt/.env" REVERB_SERVER_PORT "$reverb_port"
+  set_reverb_env "$wt/.env" "$reverb_port"
   env_set "$wt/.env" APP_URL "http://localhost:$app_port"
   env_set "$wt/.env" DB_DATABASE "$newdb"
   env_set "$wt/.env" REDIS_PREFIX "${slug}_"
@@ -356,6 +368,21 @@ cmd_create() {
   # Wire COMPOSE_FILE so a plain `vendor/bin/sail` in the worktree uses the override
   # (and runs exec as the `sail` user, not root — avoiding root-owned files at cleanup).
   env_set "$wt/.env" COMPOSE_FILE "$(compose_file_env "$wt")"
+
+  # Real-time sanity check. The worktree remaps Reverb's HOST-forward via FORWARD_REVERB_PORT,
+  # which only takes effect if the project's compose forwards the host side through that var.
+  # The legacy '${REVERB_SERVER_PORT:-8080}:8080' shape overloads the bind port and can't be
+  # remapped per worktree (the override can't fix it — Compose appends ports lists, never
+  # replaces). Warn loudly but don't fail; backend tests are unaffected.
+  local basecompose; basecompose="$(detect_compose_file "$wt" 2>/dev/null || true)"
+  if [[ -n "$basecompose" ]] \
+     && grep -q 'REVERB_SERVER_PORT' "$wt/$basecompose" 2>/dev/null \
+     && ! grep -q 'FORWARD_REVERB_PORT' "$wt/$basecompose" 2>/dev/null; then
+    echo "warning: $basecompose forwards Reverb via \${REVERB_SERVER_PORT} — websockets/real-time" >&2
+    echo "         won't work in worktrees (worktree pages would cross-subscribe to the main stack)." >&2
+    echo "         Change that ports line to '\${FORWARD_REVERB_PORT:-8080}:8080' to match your" >&2
+    echo "         FORWARD_DB_PORT/FORWARD_MAILPIT_PORT convention." >&2
+  fi
 
   if [[ "$no_up" == 1 ]]; then
     trap - ERR
@@ -504,7 +531,7 @@ cmd_ports() {
     branch="$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
     printf '%-22s %-9s %-9s %-9s\n' "$branch" \
       "$(env_get "$d/.env" APP_PORT)" "$(env_get "$d/.env" VITE_PORT)" \
-      "$(env_get "$d/.env" REVERB_SERVER_PORT)"
+      "$(env_get "$d/.env" FORWARD_REVERB_PORT)"
   done < <(list_worktree_paths)
 }
 
