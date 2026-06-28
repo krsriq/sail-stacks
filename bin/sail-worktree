@@ -393,6 +393,7 @@ cmd_create() {
     # --no-up skips the asset build (no container); flag it for render/browser tests.
     [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null \
       && echo "  (cd $wt && ./vendor/bin/sail npm run build)   # for render/browser tests"
+    echo "Then work from the worktree: cd $wt (not the main checkout)."
     return 0
   fi
 
@@ -418,7 +419,10 @@ cmd_create() {
   trap - ERR
   echo ""
   echo "Ready:  http://localhost:$app_port"
-  echo "Commands (from the worktree): cd $wt && ./vendor/bin/sail <artisan|npm|test|...>"
+  echo "Work from here now:  cd $wt"
+  echo "  Make this your working dir for the rest of the task — write plans, edit files, and run"
+  echo "  ./vendor/bin/sail <artisan|npm|test|...> here, NOT in the main checkout. (cd back to the"
+  echo "  main checkout before 'sail-worktree cleanup $branch'.)"
   echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
 }
 

@@ -23,6 +23,16 @@ The repo is a Sail project (a base compose file defines a `laravel.test` / `sail
 - Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev <branch>`.
 - Done: `sail-worktree cleanup <branch>` (NEVER `git worktree remove` by hand).
 
+## After create: work from the worktree
+Run `create` from the main checkout (it has to locate the project there). The moment it
+succeeds, **`cd` into the printed worktree path and treat it as your project root for the
+rest of the task** — write plans, create/edit files, and run tests there. `create` only makes
+the worktree on disk; it can't move your session, so if you keep working in the main checkout
+your plan files and edits land in the wrong tree (the isolated code lives in the worktree).
+**Before `cleanup`, `cd` back to the main checkout** — you can't cleanly remove a worktree your
+shell is sitting inside. If a separate, worktree-scoped session picks up the work later, make
+sure the plan was written into the worktree so that session can see it.
+
 ## If something fails
 - "main app not running" / "MySQL unreachable": run `sail up -d` in the main checkout, retry.
 - Mid-flow failure: run the exact `sail-worktree cleanup <branch> --force` command it printed,
@@ -63,6 +73,9 @@ $ sail-worktree create payments-refactor
 ==> cloning data from myapp
 ==> starting app container
 Ready:  http://localhost:8200
-Commands (from the worktree): cd .../myapp-trees/payments_refactor && ./vendor/bin/sail artisan test
-Front end:  (cd .../myapp-trees/payments_refactor && ./vendor/bin/sail npm run dev)
+Work from here now:  cd .../myapp-trees/payments_refactor
+  Make this your working dir for the rest of the task — write plans, edit files, and run
+  ./vendor/bin/sail <artisan|npm|test|...> here, NOT in the main checkout. (cd back to the
+  main checkout before 'sail-worktree cleanup payments-refactor'.)
+Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev payments-refactor'.
 ```
