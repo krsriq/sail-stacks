@@ -1,0 +1,28 @@
+# Bundled shared Traefik proxy for sails (and sail-worktree native mode).
+# SHARED infrastructure: one instance per machine, not per project. sails's
+# `ensure-proxy` starts it only if no proxy is already serving on :80.
+#
+# Mirrors the known-good local config: web entrypoint on :80, Docker provider on the
+# `proxy` network, exposedbydefault=false. The insecure dashboard is bound to loopback
+# (127.0.0.1:8090) so the router/service topology is not reachable from the LAN.
+services:
+    traefik:
+        image: 'traefik:v3.3'
+        restart: unless-stopped
+        command:
+            - '--providers.docker=true'
+            - '--providers.docker.exposedbydefault=false'
+            - '--providers.docker.network=proxy'
+            - '--entrypoints.web.address=:80'
+            - '--api.dashboard=true'
+            - '--api.insecure=true'
+        ports:
+            - '80:80'
+            - '127.0.0.1:8090:8080'
+        volumes:
+            - '/var/run/docker.sock:/var/run/docker.sock:ro'
+        networks:
+            - proxy
+networks:
+    proxy:
+        external: true

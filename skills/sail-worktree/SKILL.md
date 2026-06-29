@@ -45,6 +45,8 @@ the box.
 - Park / resume: `sail-worktree down [<branch>]` / `sail-worktree up [<branch>]` — branch is
   optional; from inside the worktree, run them bare and they act on the current branch.
 - Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev [<branch>]`.
+- Re-wire in place (regenerate `compose.sail-worktree.yaml`, e.g. after a `sail-worktree` upgrade or
+  a `teardown`): `sail-worktree adopt --force` — reuses the existing DB instead of recreating it.
 
 ## If something fails
 - "main app not running" / "MySQL unreachable": run `sail up -d` in the main checkout, retry.
@@ -74,11 +76,23 @@ If `create`/`adopt` warns that `compose.yaml` forwards Reverb via `${REVERB_SERV
 that to the user**: websockets/real-time won't work in the worktree (its pages cross-subscribe
 to the main stack) until the project's compose forwards Reverb via `'${FORWARD_REVERB_PORT:-8080}:8080'`
 instead. It's a one-line project change the tool can't make automatically. Backend tests are
-unaffected.
+unaffected. **This caveat applies to ports-mode worktrees only** — in Traefik-native mode
+(below), websockets route over the Traefik reverb hostname regardless of the forward shape, so
+the warning doesn't apply there.
+
+## Traefik-native worktrees
+If the project opts into the shared Traefik `proxy` network (and that network is up), worktrees
+route through Traefik instead of `localhost:<port>`: `create`/`adopt` print a hostname URL like
+`http://<slug>.<project-domain>` (and Reverb at `reverb.<slug>.<project-domain>`). No
+`/etc/hosts` edits are needed — `*.localhost` resolves to loopback automatically. If the project
+wants Traefik but the `proxy` network isn't up, the tool warns and falls back to the ports mode
+above; set `SWT_DISABLE_TRAEFIK=1` to force ports mode regardless.
 
 ## Relay to the user
-Surface the printed app URL. Backend-only worktrees need nothing further; for browser work
-point the user (or yourself) at `sail-worktree dev <branch>` above.
+Surface the printed app URL — in Traefik-native mode this may be a hostname (e.g.
+`http://<slug>.<project-domain>`) rather than `localhost:<port>`. Backend-only worktrees need
+nothing further; for browser work point the user (or yourself) at `sail-worktree dev <branch>`
+above.
 
 ## Example
 ```

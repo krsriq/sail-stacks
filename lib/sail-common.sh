@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# sail-common.sh — pure, Docker-free helpers shared by sail-worktree and sails.
+# Sourced by both tools. Existing swt_ names are kept to limit the refactor's blast radius.
+# No `set -euo pipefail` here — the sourcing script owns shell options.
+
+# ---------- naming / hashing ----------
+
+swt_short_hash() { # STR -> 6 hex
+  printf '%s' "$1" | sha1sum | cut -c1-6
+}
+
+swt_slugify() { # BRANCH -> slug
+  local s
+  s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/[^a-z0-9]+/_/g; s/^_+//; s/_+$//')"
+  [[ -z "$s" ]] && s="wt"
+  [[ "$s" =~ ^[0-9] ]] && s="wt_$s"
+  printf '%s' "$s"
+}
+
+swt_fit_slug() { # SLUG MAXLEN BRANCH
+  local slug="$1" max="$2" branch="$3"
+  (( max < 8 )) && max=8
+  if (( ${#slug} > max )); then
+    local h keep
+    h="$(swt_short_hash "$branch")"
+    keep=$(( max - 7 ))            # room for "_" + 6 hex
+    (( keep < 1 )) && keep=1
+    slug="${slug:0:keep}_${h}"
+  fi
+  printf '%s' "$slug"
+}
+
+swt_db_name() { # MAINDB SLUG BRANCH
+  local maindb="$1" slug="$2" branch="$3" max
+  max=$(( 64 - ${#maindb} - 1 ))
+  (( max > 40 )) && max=40
+  printf '%s_%s' "$maindb" "$(swt_fit_slug "$slug" "$max" "$branch")"
+}
+
+swt_url_host() { # URL -> bare host (no scheme, :port, or path)
+  local u="$1"
+  u="${u#*://}"     # strip scheme://
+  u="${u%%/*}"      # strip /path
+  u="${u%%:*}"      # strip :port
+  printf '%s' "$u"
+}
+
+swt_host_label() { # SLUG -> DNS label (underscores become dashes)
+  printf '%s' "${1//_/-}"
+}
+
+swt_router_name() { # HOST -> globally-unique Traefik router id (non-alnum -> dash, + host hash so distinct hosts never collide)
+  printf '%s-%s' "${1//[^a-zA-Z0-9]/-}" "$(swt_short_hash "$1")"
+}
+
+# ---------- env file get/set ----------
+
+env_get() { # FILE KEY
+  local file="$1" key="$2"
+  grep "^${key}=" "$file" 2>/dev/null | tail -n1 | cut -d= -f2- || true
+}
+
+env_set() { # FILE KEY VALUE
+  local file="$1" key="$2" val="$3"
+  if grep -q "^${key}=" "$file" 2>/dev/null; then
+    local esc="$val"
+    esc="${esc//\\/\\\\}"   # backslash first
+    esc="${esc//&/\\&}"      # & is "whole match" in sed replacement
+    esc="${esc//|/\\|}"      # our delimiter
+    sed -i "s|^${key}=.*|${key}=${esc}|g" "$file"
+  else
+    # ensure trailing newline before appending (tail -c1 is empty iff file ends in \n)
+    if [[ -s "$file" && -n "$(tail -c1 "$file")" ]]; then printf '\n' >> "$file"; fi
+    printf '%s=%s\n' "$key" "$val" >> "$file"
+  fi
+}
+
+# ---------- compose file detection ----------
+
+detect_compose_file() { # DIR
+  local dir="$1" c
+  if [[ -n "${SWT_COMPOSE_FILE:-}" ]]; then printf '%s' "$SWT_COMPOSE_FILE"; return 0; fi
+  for c in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+    [[ -f "$dir/$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+detect_project_override() { # DIR -> filename or "" (status 1)
+  local dir="$1" c
+  for c in compose.override.yaml compose.override.yml \
+           docker-compose.override.yml docker-compose.override.yaml; do
+    [[ -f "$dir/$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+# ---------- gitignore ----------
+
+gitignore_override() { # WT_DIR
+  local gi="$1/.gitignore"
+  grep -qxF 'compose.sail-worktree.yaml' "$gi" 2>/dev/null \
+    || printf '\ncompose.sail-worktree.yaml\n' >> "$gi"
+}
+
+# ---------- port allocation ----------
+# _used_ports / allocate_port take a DIRSRC: the NAME of a function that prints one
+# project directory per line. sail-worktree passes _all_checkout_dirs (its git
+# worktrees); sails passes _sails_project_dirs (its marker-glob projects). This
+# is what keeps port uniqueness correct for each tool without a shared registry.
+
+next_free_port() { # BASE USED...
+  local base="$1"; shift || true
+  local used=" $* " p="$base"
+  while [[ "$used" == *" $p "* ]]; do p=$(( p + 1 )); done
+  printf '%s' "$p"
+}
+
+_host_bound() { # PORT -> 0 if bound
+  ss -ltn 2>/dev/null | grep -q ":$1[[:space:]]"
+}
+
+_used_ports() { # KEY DIRSRC
+  local key="$1" dirsrc="$2" p d
+  while IFS= read -r d; do
+    [[ -f "$d/.env" ]] || continue
+    p="$(env_get "$d/.env" "$key")"; [[ -n "$p" ]] && printf '%s ' "$p"
+  done < <("$dirsrc")
+}
+
+allocate_port() { # KEY BASE DIRSRC
+  local key="$1" base="$2" dirsrc="$3" cand
+  cand="$base"
+  while :; do
+    cand="$(next_free_port "$cand" $(_used_ports "$key" "$dirsrc"))"
+    if _host_bound "$cand"; then cand=$(( cand + 1 )); continue; fi
+    break
+  done
+  printf '%s' "$cand"
+}
+
+# ---------- traefik ----------
+# One route's router+service labels (indent 6, single-quoted). The shared enable/network
+# lines are emitted once per service by the caller, not here. ROUTER is the Traefik router
+# id (e.g. the router base for the app, "<base>-reverb" for reverb).
+
+traefik_labels() { # ROUTER HOST PORT
+  local r="$1" host="$2" port="$3" ep="${SWT_TRAEFIK_ENTRYPOINT:-web}"
+  printf "      - 'traefik.http.routers.%s.rule=Host(\`%s\`)'\n" "$r" "$host"
+  printf "      - 'traefik.http.routers.%s.entrypoints=%s'\n" "$r" "$ep"
+  printf "      - 'traefik.http.routers.%s.service=%s'\n" "$r" "$r"
+  printf "      - 'traefik.http.services.%s.loadbalancer.server.port=%s'\n" "$r" "$port"
+}
