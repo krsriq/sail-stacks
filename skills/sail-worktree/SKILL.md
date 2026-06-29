@@ -42,8 +42,9 @@ the box.
 
 ## Other commands
 - Inspect: `sail-worktree list` / `sail-worktree ports`.
-- Park / resume: `sail-worktree down <branch>` / `sail-worktree up <branch>`.
-- Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev <branch>`.
+- Park / resume: `sail-worktree down [<branch>]` / `sail-worktree up [<branch>]` — branch is
+  optional; from inside the worktree, run them bare and they act on the current branch.
+- Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev [<branch>]`.
 
 ## If something fails
 - "main app not running" / "MySQL unreachable": run `sail up -d` in the main checkout, retry.

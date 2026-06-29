@@ -9,3 +9,4 @@ assert_contains "$(swt create 2>&1 || true)" "branch"  "create without branch ex
 assert_contains "$(swt --help 2>&1)" "adopt"    "--help lists adopt"
 assert_contains "$(swt --help 2>&1)" "teardown" "--help lists teardown"
 assert_status 2 swt adopt stray-arg
+assert_contains "$(swt --help 2>&1)" "up [<branch>]" "--help shows up's branch is optional"

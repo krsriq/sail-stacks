@@ -201,6 +201,28 @@ find_worktree_for_branch() { # BRANCH -> path
   return 1
 }
 
+# Resolve the (worktree path, branch) a command should act on. With a BRANCH arg,
+# look it up; without one, fall back to the worktree the caller is standing in —
+# so `cd` into a worktree and run `up`/`down`/`dev`/`teardown` bare. CMD is only
+# used to phrase errors. Prints "PATH<TAB>BRANCH"; refuses the main checkout and
+# detached HEADs so a bare invocation never targets something surprising.
+resolve_wt_branch() { # CMD [BRANCH] -> "PATH\tBRANCH"
+  local cmd="$1" branch="${2:-}" maindir wt
+  maindir="$(main_checkout_dir)" || { echo "$cmd: could not determine main checkout (run inside a Sail project)" >&2; return 1; }
+  if [[ -n "$branch" ]]; then
+    wt="$(find_worktree_for_branch "$branch")" || { echo "$cmd: no worktree for branch $branch" >&2; return 1; }
+  else
+    wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "$cmd: not inside a git worktree (pass a <branch>)" >&2; return 1; }
+    branch="$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    [[ -z "$branch" || "$branch" == HEAD ]] && { echo "$cmd: worktree is on a detached HEAD — check out a branch or pass a <branch>." >&2; return 1; }
+  fi
+  if [[ "$wt" == "$maindir" ]]; then
+    echo "$cmd: that resolves to the main checkout, not a worktree — pass a <branch> with a worktree." >&2
+    return 1
+  fi
+  printf '%s\t%s\n' "$wt" "$branch"
+}
+
 _main_env() { printf '%s/.env' "$(main_checkout_dir)"; }
 
 db_service() {
@@ -280,9 +302,9 @@ Usage:
   sail-worktree teardown [<branch>] [--keep-db]          # tear down infra; leave the git worktree
   sail-worktree list
   sail-worktree ports
-  sail-worktree up <branch>
-  sail-worktree down <branch>
-  sail-worktree dev <branch>      # background `composer dev` (vite/queue/reverb) for browser work
+  sail-worktree up [<branch>]     # branch optional: defaults to the worktree you're in
+  sail-worktree down [<branch>]
+  sail-worktree dev [<branch>]    # background `composer dev` (vite/queue/reverb) for browser work
   sail-worktree --help | --version
 
 For the harness flow (keep the conversation, get worktree-rooted @-mention): let the agent
@@ -606,14 +628,7 @@ cmd_teardown() {
     -*) echo "teardown: unknown flag $1" >&2; return 2;;
     *) branch="$1";; esac; shift; done
 
-  local maindir wt; maindir="$(main_checkout_dir)" || { echo "teardown: could not determine main checkout" >&2; return 1; }
-  if [[ -n "$branch" ]]; then
-    wt="$(find_worktree_for_branch "$branch")" || { echo "teardown: no worktree for branch $branch" >&2; return 1; }
-  else
-    wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "teardown: not inside a git worktree (pass a <branch>)" >&2; return 1; }
-    branch="$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  fi
-  [[ "$wt" == "$maindir" ]] && { echo "teardown: refusing to tear down the main checkout" >&2; return 1; }
+  local wt; IFS=$'\t' read -r wt branch < <(resolve_wt_branch teardown "$branch") || return 1
 
   _teardown_infra "$wt" "$branch" "$keep_db"
   echo "torn down Sail infra for ${branch:-$wt} (container$([[ "$keep_db" == 0 ]] && echo " + database"))."
@@ -655,16 +670,14 @@ cmd_ports() {
 }
 
 cmd_up() {
-  local branch="${1:-}"; [[ -z "$branch" ]] && { echo "up requires a <branch>" >&2; return 2; }
-  local wt; wt="$(find_worktree_for_branch "$branch")" || { echo "up: no worktree for $branch" >&2; return 1; }
+  local wt branch; IFS=$'\t' read -r wt branch < <(resolve_wt_branch up "${1:-}") || return 1
   dc_wt "$wt" up -d --no-deps "${SWT_APP_SERVICE:-laravel.test}"
   _wait_app_ready "$wt" "${SWT_APP_SERVICE:-laravel.test}"
   echo "up: http://localhost:$(env_get "$wt/.env" APP_PORT)"
 }
 
 cmd_down() {
-  local branch="${1:-}"; [[ -z "$branch" ]] && { echo "down requires a <branch>" >&2; return 2; }
-  local wt; wt="$(find_worktree_for_branch "$branch")" || { echo "down: no worktree for $branch" >&2; return 1; }
+  local wt branch; IFS=$'\t' read -r wt branch < <(resolve_wt_branch down "${1:-}") || return 1
   dc_wt "$wt" down
   echo "down: $branch"
 }
@@ -675,8 +688,7 @@ cmd_down() {
 # stop it — no orphans). Intended for browser/Playwright work; backend-only worktrees
 # never need it.
 cmd_dev() {
-  local branch="${1:-}"; [[ -z "$branch" ]] && { echo "dev requires a <branch>" >&2; return 2; }
-  local wt; wt="$(find_worktree_for_branch "$branch")" || { echo "dev: no worktree for $branch" >&2; return 1; }
+  local wt branch; IFS=$'\t' read -r wt branch < <(resolve_wt_branch dev "${1:-}") || return 1
   local appsvc app_port vite_port
   appsvc="${SWT_APP_SERVICE:-laravel.test}"
   app_port="$(env_get "$wt/.env" APP_PORT)"
