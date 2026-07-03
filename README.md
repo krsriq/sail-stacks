@@ -40,7 +40,7 @@ Worktree: feature/my-feature              │
 ```bash
 # 1. Symlink the CLIs
 ln -s "$PWD/bin/sail-worktree" ~/.local/bin/sail-worktree
-`ln -s "$PWD/bin/sails"    ~/.local/bin/sails`   # only if you want sails (see below)
+ln -s "$PWD/bin/sails"    ~/.local/bin/sails
 
 # 2. Install the Claude Code skill (optional)
 ln -s "$PWD/skills/sail-worktree" ~/.claude/skills/
