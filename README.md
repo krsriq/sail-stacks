@@ -1,25 +1,20 @@
-# Sail Worktree
+# Sail Stacks
 
-`sail-worktree` lets you run multiple Laravel Sail git worktrees simultaneously
-without duplicating the heavy shared infrastructure. Each worktree gets its own
-app container on a deterministic port, but shares the main stack's database,
-Redis, object storage (rustfs/MinIO), and Docker network — so you can test a
-feature branch side-by-side with production without extra RAM or boot time.
+Run many Laravel Sail stacks on one machine at the same time — without the port
+hunting, `.env` juggling, and duplicated infrastructure that normally makes that painful.
 
-## Shared-infrastructure diagram
+Every "main" Sail project wants host port `:80` and its own `FORWARD_DB_PORT`; every
+feature branch you want to test side-by-side wants a full copy of the DB, Redis, and
+storage. Sail Stacks removes both frictions with one shared Traefik proxy (hostname
+routing, no manual ports) and shared infrastructure, wrapped in two small CLIs:
 
-```
-Main Sail stack (docker compose up -d)
-├── db          (MySQL)       ─── shared ──┐
-├── redis                     ─── shared ──┤
-├── minio/rustfs              ─── shared ──┤
-└── laravel.test (main app)                │
-                                           │  same Docker network
-Worktree: feature/my-feature              │
-└── laravel.test (worktree app) ──────────┘
-    port 8200 / vite 5274 / reverb 8090
-    compose.sail-worktree.yaml (gitignored)
-```
+| Tool             | Solves                                          | Use it when                                      |
+|------------------|-------------------------------------------------|--------------------------------------------------|
+| **`sail-worktree`** | Parallelism **within one project**              | You want to run feature branches side-by-side, each in its own git worktree, sharing the main stack's DB/Redis/storage. |
+| **`sails`**         | Parallelism **across separate projects**        | You want several independent "main" Sail projects up at once, each at its own hostname, with zero port bookkeeping. |
+
+Both ship from this one repo, share a common library (`lib/sail-common.sh`) and the same
+bundled Traefik proxy (`proxy/`), and follow the same conventions.
 
 ## Requirements
 
@@ -40,7 +35,7 @@ Worktree: feature/my-feature              │
 ```bash
 # 1. Symlink the CLIs
 ln -s "$PWD/bin/sail-worktree" ~/.local/bin/sail-worktree
-ln -s "$PWD/bin/sails"    ~/.local/bin/sails
+ln -s "$PWD/bin/sails"         ~/.local/bin/sails
 
 # 2. Install the Claude Code skill (optional)
 ln -s "$PWD/skills/sail-worktree" ~/.claude/skills/
@@ -51,6 +46,54 @@ cp -r skills/sail-worktree ~/.claude/skills/
 Make sure `~/.local/bin` is on your `$PATH`. Both CLIs resolve through the symlink to
 find their bundled `lib/` and `proxy/`, so run them via the symlink rather than copying
 the scripts out of the repo.
+
+## The shared foundation
+
+Both tools rest on the same two ideas.
+
+**Shared infrastructure.** The heavy services — MySQL, Redis, object storage
+(rustfs/MinIO) — are booted once and reused. A `sail-worktree` branch attaches to the
+*main stack's* infra on the same Docker network; every `sails` project runs its own
+stack but shares the one proxy. Either way you don't pay RAM or boot time per extra stack.
+
+```
+Main Sail stack (docker compose up -d)
+├── db          (MySQL)       ─── shared ──┐
+├── redis                     ─── shared ──┤
+├── minio/rustfs              ─── shared ──┤
+└── laravel.test (main app)                │
+                                           │  same Docker network
+Worktree: feature/my-feature               │
+└── laravel.test (worktree app) ───────────┘
+    port 8200 / vite 5274 / reverb 8090
+    compose.sail-worktree.yaml (gitignored)
+```
+
+**One shared Traefik proxy.** The repo bundles a Traefik reverse proxy
+(`proxy/compose.traefik.yaml`). A single instance is shared across *every* stack on the
+machine, reused by role — detection keys on who's actually publishing host `:80` on the
+`proxy` Docker network, not duplicated per project. Traefik routes each stack by
+hostname (`http://<slug>.localhost`, `reverb.<slug>.localhost`, …); `*.localhost`
+resolves to loopback, so there are no `/etc/hosts` edits and no per-stack port
+allocation for HTTP traffic. (MySQL is raw TCP, not HTTP-routable, so it still gets a
+real host port — see each tool below.)
+
+**ddev coexistence.** Our Traefik owns host `:80`. If a project is also served by
+[ddev](https://ddev.com), ddev runs its own Traefik (`ddev-router`) and structurally
+contends for `:80` — whichever stack boots first wins the bind. That's a real port
+conflict, but it doesn't break detection: Sail Stacks keys on the `proxy` Docker
+network's *name*, not on which process is bound to `:80`, so detection stays correct
+regardless of boot order.
+
+---
+
+# `sail-worktree`
+
+Run multiple Laravel Sail git worktrees simultaneously without duplicating the shared
+infrastructure. Each worktree gets its own app container on a deterministic port (or
+hostname, under Traefik) but shares the main stack's database, Redis, object storage,
+and Docker network — so you can test a feature branch side-by-side with production
+without extra RAM or boot time.
 
 ## Commands
 
@@ -85,6 +128,24 @@ override, frontend build, container up) — they differ only in **who makes the 
 
 Both leave the other's territory alone: `adopt`/`teardown` never call `git worktree add/remove`.
 
+## Routing: Traefik vs. ports
+
+`sail-worktree` decides, per project, whether to route a worktree through the shared
+Traefik proxy or fall back to a bare `localhost:<port>` forward. Detection resolves to
+one of three modes:
+
+- **`native`** — the project's compose override opts into Traefik **and** the shared `proxy`
+  Docker network is up. The worktree's app (and Reverb, if used) is attached to the `proxy`
+  network with `traefik.enable=true` router labels, and the printed URL is a hostname:
+  `http://<slug>.<project-domain>` (Reverb at `reverb.<slug>.<project-domain>`). No port
+  allocation, no `/etc/hosts` edits.
+- **`fallback-warn`** — the project wants Traefik but the `proxy` network isn't up (main stack's
+  proxy not started, or genuinely absent). `create`/`adopt` print a warning and fall back to the
+  ports mode below.
+- **`ports`** — the project has no Traefik override at all. `http://localhost:<port>`.
+
+Set `SWT_DISABLE_TRAEFIK=1` to force ports mode regardless of what the project wants.
+
 ## Environment variables
 
 | Variable               | Default                  | Description                                                                             |
@@ -102,34 +163,6 @@ Both leave the other's territory alone: `adopt`/`teardown` never call `git workt
 | `SWT_PROXY_NETWORK_KEY`| `proxy`                  | Compose network key used to attach the worktree app to the proxy network.               |
 | `SWT_TRAEFIK_ENTRYPOINT` | `web`                  | Traefik entrypoint name used in the generated router labels.                             |
 | `SWT_DISABLE_TRAEFIK`  | unset                    | Set to force ports mode even when the project opts into Traefik and `proxy` is up.       |
-
-## Traefik-native worktrees
-
-`sail-worktree` detects, per project, whether to route a worktree's app through a shared
-Traefik reverse proxy instead of a bare `localhost:<port>` forward. Detection resolves to one of
-three modes:
-
-- **`native`** — the project's compose override opts into Traefik **and** the shared `proxy`
-  Docker network is up. The worktree's app (and Reverb, if used) is attached to the `proxy`
-  network with `traefik.enable=true` router labels, and the printed URL is a hostname:
-  `http://<slug>.<project-domain>` (Reverb at `reverb.<slug>.<project-domain>`). No port
-  allocation, no `/etc/hosts` edits — `*.localhost` resolves to loopback.
-- **`fallback-warn`** — the project wants Traefik but the `proxy` network isn't up (main stack's
-  proxy not started, or genuinely absent). `create`/`adopt` print a warning and fall back to the
-  ports mode below.
-- **`ports`** — the project has no Traefik override at all. Behavior is unchanged from before:
-  `http://localhost:<port>`.
-
-Set `SWT_DISABLE_TRAEFIK=1` to force ports mode regardless of what the project wants. Detection
-keys on the *presence of the `proxy` network*, not on any assumption about who's listening on
-host port `:80` — see the ddev note below for why that distinction matters.
-
-**ddev coexistence.** Our Traefik owns host `:80` for proxying worktree traffic. If the project
-is also served by [ddev](https://ddev.com), ddev runs its own Traefik (`ddev-router`) and
-structurally contends for the same `:80` — whichever stack boots first wins the bind. That's a
-real port conflict, but it doesn't break worktree detection: `sail-worktree` keys `native` mode
-on the `proxy` Docker network's *name*, not on which process is bound to `:80`, so detection
-stays correct regardless of boot order.
 
 ## Operational notes
 
@@ -191,22 +224,18 @@ configured by the main stack. Uploads from any worktree land in the same bucket.
 you need an isolated key (e.g. to test encryption migrations) copy and edit the
 worktree's `.env` before running `sail-worktree up`.
 
-## sails
+---
 
-`sail-worktree` solves *branches within one project*. `sails` solves a different problem:
-*multiple main Laravel Sail projects*. Each project normally wants host port `:80` and its own
-`FORWARD_DB_PORT`, so running two or three "main" stacks side by side turns into manual port
-hunting and `.env` juggling. `sails` routes every project's app through a single shared
-Traefik proxy by hostname, and auto-allocates a stable MySQL port per project — so any number of
-main stacks can be up at once with zero manual port bookkeeping.
+# `sails`
 
-`sails` is a separate CLI. Symlink it once (see [Install](#install)):
+Where `sail-worktree` handles branches within one project, `sails` handles the other
+axis: **multiple main Laravel Sail projects at once**. Each project normally wants host
+port `:80` and its own `FORWARD_DB_PORT`, so running two or three side by side turns into
+manual port hunting and `.env` juggling. `sails` routes every project through the shared
+Traefik proxy by hostname and auto-allocates a stable MySQL port per project — so any
+number of main stacks can be up at once with zero manual port bookkeeping.
 
-```bash
-ln -s "$PWD/bin/sails" ~/.local/bin/sails
-```
-
-**Daily flow:**
+## Daily flow
 
 ```bash
 cd ~/htdocs/my-project
@@ -217,7 +246,7 @@ The first `up` adopts the project (wires `.env` + a generated compose override),
 shared proxy is running, and boots the app in the foreground at `http://my-project.localhost`.
 Subsequent `up`s just re-wire from the current `.env` and boot.
 
-**Commands:**
+## Commands
 
 | Command                                   | Description                                                                                       |
 |--------------------------------------------|-----------------------------------------------------------------------------------------------------|
@@ -229,18 +258,19 @@ Subsequent `up`s just re-wire from the current `.env` and boot.
 | `proxy up\|down\|status`                    | Manage the shared Traefik proxy directly.                                                            |
 | `--help` / `--version`                      | Show usage / print version.                                                                          |
 
-**Bundled proxy.** `sails` ships its own Traefik reverse proxy (`proxy/compose.traefik.yaml`)
-and `up` ensures it's running automatically — you never start it by hand (`adopt` only wires the
-project; the proxy comes up on the first `up`). It's shared across
-*every* adopted project on the machine: one proxy, reused by role (detected by who's actually
-publishing host `:80` on the `proxy` network), not duplicated per project.
+## Notes
+
+**The proxy comes up on its own.** `up` ensures the bundled Traefik proxy is running —
+you never start it by hand (`adopt` only wires the project; the proxy comes up on the
+first `up`). See [The shared foundation](#the-shared-foundation) for how the one proxy is
+reused across every adopted project.
 
 **Hostnames and the auto MySQL port.** Each project gets `http://<slug>.localhost` for the app,
 `http://mailpit.<slug>.localhost` for Mailpit, and `reverb.<slug>.localhost` for Reverb — no
-`/etc/hosts` edits needed, since `*.localhost` resolves to loopback. MySQL still needs a real host
-port (raw TCP, not HTTP-routable), so `sails` hash-seeds one per project slug from a fixed
-band (`33000`–`33899` by default) and walks past collisions — the same project gets the same port
-on every machine, and re-running `up`/`adopt` reuses the persisted port rather than re-picking.
+`/etc/hosts` edits needed. MySQL still needs a real host port (raw TCP, not HTTP-routable), so
+`sails` hash-seeds one per project slug from a fixed band (`33000`–`33899` by default) and walks
+past collisions — the same project gets the same port on every machine, and re-running `up`/`adopt`
+reuses the persisted port rather than re-picking.
 
 **Plain `sail` keeps working.** Adoption only rewrites known keys in `.env` (`COMPOSE_FILE`,
 `APP_URL`, ports, etc.) and adds a generated `compose.sails.yaml`; it never touches
