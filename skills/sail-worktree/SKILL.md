@@ -5,12 +5,12 @@ description: Use when starting isolated branch or feature work in a Laravel Sail
 
 # sail-worktree
 
-For Laravel Sail projects, never set up worktrees by hand (`git worktree` + a second `sail up`) —
-that causes the port conflicts and wasted setup this tool avoids. Use the `sail-worktree` CLI.
-**Applies when:** the repo is a Sail project (base compose defines a `laravel.test` / `sail-*`
-service) and the task wants an isolated branch.
+For Laravel Sail projects, never set up worktrees by hand (`git worktree` + a second `sail up`) — that causes the port
+conflicts and wasted setup this tool avoids. Use the `sail-worktree` CLI. **Applies when:** the repo is a Sail project (
+base compose defines a `laravel.test` / `sail-*` service) and the task wants an isolated branch.
 
 ## Harness flow
+
 In a session with `EnterWorktree`, use this path — it relocates *this* session into the worktree
 (conversation preserved), making cwd, git, and `@`-mention worktree-scoped.
 
@@ -23,6 +23,7 @@ In a session with `EnterWorktree`, use this path — it relocates *this* session
 5. `ExitWorktree` — removes the worktree + branch.
 
 ## Running commands
+
 Use `./vendor/bin/sail <artisan|npm|test|...>`: `adopt` wired `COMPOSE_FILE` into the worktree
 `.env`, so plain `sail` picks up the override (shared network, no second stack) and runs as the
 `sail` user. **Never** use raw `docker compose exec laravel.test …` — it runs as **root** and
@@ -32,7 +33,9 @@ Trust the CLI's output: it prints the Ready URL, frontend hint, and (on failure)
 command. Surface the app URL and relay any warning verbatim.
 
 ## Off the happy path → read reference.md
+
 Load `reference.md` (in this skill dir) when you hit any of these:
+
 - **No harness** (plain CLI, can't relocate a session) → standalone `create`/`cleanup` flow.
 - **Browser / Playwright / UI verification** → `sail-worktree dev` (backgrounds the live stack).
 - **Traefik-native mode** — hostname URLs instead of `localhost:<port>`.
