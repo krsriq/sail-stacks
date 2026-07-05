@@ -722,6 +722,21 @@ _running() { # SLUG -> "running"|"stopped"
        | grep -qxF "$name"; then echo running; else echo stopped; fi
 }
 
+# A running worktree container is "poisoned" when its /var/www/html bind mount points
+# at a deleted+recreated host inode — i.e. the worktree dir was removed and recreated
+# underneath it (skipping teardown). The kernel tags such a mount's root with a
+# "//deleted" suffix in mountinfo, and runc's CVE-2024-21626 guard then refuses EVERY
+# exec ("current working directory is outside of container mount namespace root").
+# `docker compose up -d` can't heal it — the config hash is unchanged — so callers must
+# --force-recreate. Reads mountinfo (no exec needed, works unprivileged). 0=stale.
+_mount_stale() { # SLUG -> 0 (stale) | 1 (clean / not running)
+  local name="${1}-${SWT_APP_SERVICE:-laravel.test}-1" pid
+  pid="$(docker inspect -f '{{.State.Pid}}' "$name" 2>/dev/null)" || return 1
+  [[ -z "$pid" || "$pid" == 0 ]] && return 1
+  [[ -r "/proc/$pid/mountinfo" ]] || return 1
+  grep -qF '//deleted /var/www/html ' "/proc/$pid/mountinfo"
+}
+
 cmd_list() {
   local main; main="$(main_checkout_dir)"
   printf '%-22s %-30s %-8s %-28s %-8s %s\n' BRANCH DIR APP_PORT DB STATUS URL
@@ -751,8 +766,15 @@ cmd_ports() {
 
 cmd_up() {
   local wt branch; IFS=$'\t' read -r wt branch < <(resolve_wt_branch up "${1:-}") || return 1
-  dc_wt "$wt" up -d --no-deps "${SWT_APP_SERVICE:-laravel.test}"
-  _wait_app_ready "$wt" "${SWT_APP_SERVICE:-laravel.test}"
+  local appsvc slug; appsvc="${SWT_APP_SERVICE:-laravel.test}"
+  slug="$(env_get "$wt/.env" COMPOSE_PROJECT_NAME || true)"; [[ -z "$slug" ]] && slug="$(swt_slugify "$branch")"
+  if _mount_stale "$slug"; then
+    echo "up: recreating (worktree dir was recreated under the running container)"
+    dc_wt "$wt" up -d --no-deps --force-recreate "$appsvc"
+  else
+    dc_wt "$wt" up -d --no-deps "$appsvc"
+  fi
+  _wait_app_ready "$wt" "$appsvc"
   echo "up: $(worktree_url "$wt")"
 }
 
@@ -787,6 +809,10 @@ cmd_dev() {
   if [[ "$(_running "$slug")" != running ]]; then
     echo "==> starting app container"
     dc_wt "$wt" up -d --no-deps "$appsvc"
+    _wait_app_ready "$wt" "$appsvc"
+  elif _mount_stale "$slug"; then
+    echo "==> recreating app container (worktree dir was recreated under it)"
+    dc_wt "$wt" up -d --no-deps --force-recreate "$appsvc"
     _wait_app_ready "$wt" "$appsvc"
   fi
 
