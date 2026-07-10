@@ -153,6 +153,64 @@ traefik_labels() { # ROUTER HOST PORT
   printf "      - 'traefik.http.services.%s.loadbalancer.server.port=%s'\n" "$r" "$port"
 }
 
+# ---------- compose ports parsing (full-auto publish derivation) ----------
+
+# Parse the base compose's ports: declarations WITHOUT docker (render must work with the
+# stack down). Emits one "SVC HOST_TOKEN CONTAINER_TOKEN" line per publish; a token is a
+# literal port or a '${VAR:-default}' reference (resolved later against .env). Understands
+# the Sail layout — block lists under a service-level ports: key; an optional 'ip:' prefix
+# and '/proto' suffix are dropped. Pure line-by-line parse, no YAML lib.
+sails_compose_ports() { # DIR
+  local dir="$1" base; base="$(detect_compose_file "$dir")" || return 1
+  local line insvc=0 svcind="" svc="" inports=0 ind name entry masked h c
+  local -a parts
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^services:[[:space:]]*$ ]]; then insvc=1; svc=""; inports=0; continue; fi
+    [[ "$line" =~ ^[^[:space:]] ]] && { insvc=0; inports=0; continue; }
+    (( insvc )) || continue
+    if [[ "$line" =~ ^([[:space:]]+)([A-Za-z0-9._-]+):[[:space:]]*$ ]]; then
+      ind="${#BASH_REMATCH[1]}"; name="${BASH_REMATCH[2]}"
+      [[ -z "$svcind" ]] && svcind="$ind"
+      if (( ind == svcind )); then svc="$name"; inports=0
+      elif [[ "$name" == ports && -n "$svc" ]]; then inports=1
+      else inports=0; fi
+      continue
+    fi
+    (( inports )) || continue
+    if [[ "$line" =~ ^[[:space:]]+-[[:space:]]*(.*)$ ]]; then
+      entry="${BASH_REMATCH[1]}"
+      entry="${entry%\'}"; entry="${entry#\'}"; entry="${entry%\"}"; entry="${entry#\"}"
+      entry="${entry%%/*}"                              # strip /tcp|/udp
+      # '${VAR:-def}' embeds ':-' — mask it so the host:container split on ':' stays clean.
+      masked="${entry//:-/$'\x01'}"
+      IFS=':' read -ra parts <<< "$masked"
+      case "${#parts[@]}" in
+        2) h="${parts[0]}"; c="${parts[1]}" ;;
+        3) h="${parts[1]}"; c="${parts[2]}" ;;          # ip:host:container -> drop ip
+        *) continue ;;                                  # container-only publish: no stable host port
+      esac
+      h="${h//$'\x01'/:-}"; c="${c//$'\x01'/:-}"
+      [[ -n "$h" && -n "$c" ]] && printf '%s %s %s\n' "$svc" "$h" "$c"
+    else
+      inports=0                                         # any non-list line ends the ports block
+    fi
+  done < "$dir/$base"
+}
+
+# Resolve one port token — a literal, '${VAR}', or '${VAR:-default}' — against an .env file.
+# Status 1 when the result isn't numeric (unset var without default, or junk).
+resolve_port_token() { # TOKEN ENVFILE
+  local t="$1" env="$2" v
+  if [[ "$t" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([0-9]+))?\}$ ]]; then
+    v="$(env_get "$env" "${BASH_REMATCH[1]}")"
+    v="${v:-${BASH_REMATCH[3]}}"
+  else
+    v="$t"
+  fi
+  [[ "$v" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$v"
+}
+
 # ---------- extra service routes ----------
 # Parse a project's route declaration — "sub=service:port,sub2=service2:port2" — into one
 # "SUB SERVICE PORT" record per line, so a caller can emit a Traefik-routed compose block per

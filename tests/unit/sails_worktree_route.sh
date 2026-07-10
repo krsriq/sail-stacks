@@ -1,11 +1,18 @@
-# Worktree passthrough: inside a linked git worktree, worktree-scoped sails subcommands
-# forward to sail-worktree; sails-global commands and the main checkout do not.
+# Worktree passthrough, two tiers: worktree-ONLY subcommands (create/cleanup/prune/dev/
+# teardown/ports) forward to sail-worktree from ANY cwd; overlapping ones (up/down/adopt)
+# forward only inside a linked worktree. sails-global commands never forward.
 
-# --- routed-set predicate (pure, no git/docker) ---
-for c in up down adopt dev ports teardown cleanup; do
+# --- predicate sets (pure, no git/docker) ---
+for c in create cleanup prune dev teardown ports; do
+  assert_status 0 _sails_worktree_only "$c"
+done
+for c in up down adopt list proxy poweroff release bogus; do
+  assert_status 1 _sails_worktree_only "$c"
+done
+for c in up down adopt dev ports teardown cleanup create prune; do
   assert_status 0 _sails_worktree_routed "$c"
 done
-for c in list proxy poweroff release create prune bogus; do
+for c in list proxy poweroff release bogus; do
   assert_status 1 _sails_worktree_routed "$c"
 done
 
@@ -43,9 +50,26 @@ if command -v git >/dev/null 2>&1; then
   out="$( cd "$tmp/w" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" --help 2>&1 )"
   assert_contains "$out" "sails up [dir]" "sails --help in a worktree stays sails (not forwarded)"
 
-  # From the primary checkout, dev is not a sails command and is not forwarded -> status 2.
-  ( cd "$tmp/r" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" dev >/dev/null 2>&1 ); rc=$?
-  assert_eq 2 "$rc" "dev in the main checkout is not forwarded (unknown sails command)"
+  # Worktree-only commands forward from the MAIN checkout too (one command surface).
+  out="$( cd "$tmp/r" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" dev 2>&1 )"
+  assert_contains "$out" "STUB dev" "dev in the main checkout forwards to sail-worktree"
+  out="$( cd "$tmp/r" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" create feat-x 2>&1 )"
+  assert_contains "$out" "STUB create feat-x" "create in the main checkout forwards with args"
+
+  # Overlapping commands do NOT forward from the main checkout — `up` stays sails's own
+  # (it fails on the compose-less temp repo rather than echoing via the stub).
+  out="$( cd "$tmp/r" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" up 2>&1 )"; rc=$?
+  case "$out" in *"STUB up"*) assert_eq no yes "up in the main checkout must not forward" ;;
+    *) assert_eq ok ok "up in the main checkout stays sails" ;; esac
+
+  # `sails worktree <anything...>` (alias wt) forwards VERBATIM from anywhere — including the
+  # overlapping names the flat tiers reserve for sails in a main checkout.
+  out="$( cd "$tmp/r" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" worktree up feat-x 2>&1 )"
+  assert_contains "$out" "STUB up feat-x" "worktree namespace forwards overlapping cmd from main checkout"
+  out="$( cd "$tmp/r" && SAILS_WORKTREE_BIN="$stub" bash "$SAILS_ROOT_DIR/bin/sails" wt list 2>&1 )"
+  assert_contains "$out" "STUB list" "wt alias forwards verbatim"
+  out="$( cd "$tmp/r" && SAILS_WORKTREE_BIN="$tmp/nope" bash "$SAILS_ROOT_DIR/bin/sails" worktree up 2>&1 )"
+  assert_contains "$out" "isn't at" "missing backend reported for worktree namespace"
 
   # Missing sail-worktree binary is reported clearly rather than silently falling through.
   out="$( cd "$tmp/w" && SAILS_WORKTREE_BIN="$tmp/nope" bash "$SAILS_ROOT_DIR/bin/sails" dev 2>&1 )"; rc=$?
