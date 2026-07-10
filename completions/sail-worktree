@@ -1,0 +1,13 @@
+# sail-worktree — tab-complete worktree branch names on branch-taking subcommands.
+# Auto-loaded by bash-completion's dynamic loader (filename must equal the command).
+_sail_worktree() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  # Only complete the branch positional; leave flags/other subcommands to default.
+  case "${COMP_WORDS[1]}" in
+    up|down|dev|cleanup|teardown)
+      [[ "$cur" == -* ]] && return
+      COMPREPLY=( $(compgen -W "$(git worktree list --porcelain 2>/dev/null \
+        | awk '/^branch /{sub("refs/heads/","",$2); print $2}')" -- "$cur") ) ;;
+  esac
+}
+complete -F _sail_worktree sail-worktree

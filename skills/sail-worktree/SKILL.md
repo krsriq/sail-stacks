@@ -1,6 +1,6 @@
 ---
 name: sail-worktree
-description: Use when starting isolated branch or feature work in a Laravel Sail (Docker) project — creates and tears down git worktrees that reuse the main stack's infra (MySQL/Redis/Mailpit) instead of booting a second stack. Use instead of raw `git worktree`. Triggers on "work on this in a worktree", "isolated branch", parallel feature work in a Sail repo.
+description: MUST use when starting OR finishing isolated branch/feature work in a Laravel Sail (Docker) project — creates and tears down git worktrees that reuse the main stack's infra (MySQL/Redis/Mailpit) instead of booting a second stack. Use instead of raw `git worktree`. Triggers on "start a worktree", "isolated branch", parallel feature work in a Sail repo, AND on "close/remove/tear down the worktree", "done with this worktree", or leftover worktree containers.
 ---
 
 # sail-worktree
@@ -22,6 +22,11 @@ In a session with `EnterWorktree`, use this path — it relocates *this* session
    worktree** (it reclaims root-owned files while the container is up).
 5. `ExitWorktree` — removes the worktree + branch.
 
+**INVARIANT — never call `ExitWorktree` (or remove the worktree any other way) while
+`compose.sail-worktree.yaml` exists in it.** That file means live infra: skipping `teardown`
+strands a running container and a database. If that already happened, recover with
+`sail-worktree prune` (dry-run; `--force` to remove).
+
 ## Running commands
 
 Use `./vendor/bin/sail <artisan|npm|test|...>`: `adopt` wired `COMPOSE_FILE` into the worktree
@@ -41,4 +46,6 @@ Load `reference.md` (in this skill dir) when you hit any of these:
 - **Traefik-native mode** — hostname URLs instead of `localhost:<port>`.
 - **Websockets / Reverb** not working in the worktree.
 - **Something failed**, a command warned, or main was restarted (`sail down && sail up -d`).
+- **Leftovers** — orphaned containers/DBs from a skipped teardown, or `adopt` says the
+  database already exists → `prune` and the `adopt --force` variants.
 - **Other commands**: `list`, `ports`, `down`/`up`, `dev`, `adopt --force`, flag meanings.

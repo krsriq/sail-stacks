@@ -152,3 +152,29 @@ traefik_labels() { # ROUTER HOST PORT
   printf "      - 'traefik.http.routers.%s.service=%s'\n" "$r" "$r"
   printf "      - 'traefik.http.services.%s.loadbalancer.server.port=%s'\n" "$r" "$port"
 }
+
+# ---------- extra service routes ----------
+# Parse a project's route declaration — "sub=service:port,sub2=service2:port2" — into one
+# "SUB SERVICE PORT" record per line, so a caller can emit a Traefik-routed compose block per
+# entry (see sails's render_sails_override). Whitespace around entries is tolerated; a
+# malformed entry (missing '=' or ':', empty field, or non-numeric port) is skipped with a
+# warning rather than aborting the whole render. Pure — no Docker, no file IO.
+parse_routes() { # SPEC -> "SUB SERVICE PORT" lines
+  local spec="$1" entry sub rest svc port
+  # Values read from .env keep any surrounding quotes literally (env_get is a raw grep/cut);
+  # strip one matching pair so SAILS_ROUTES="a=b:1" and SAILS_ROUTES=a=b:1 behave the same.
+  [[ "$spec" == \"*\" ]] && spec="${spec#\"}" && spec="${spec%\"}"
+  [[ "$spec" == \'*\' ]] && spec="${spec#\'}" && spec="${spec%\'}"
+  local IFS=,
+  for entry in $spec; do
+    entry="${entry//[[:space:]]/}"
+    [[ -z "$entry" ]] && continue
+    sub="${entry%%=*}"; rest="${entry#*=}"
+    svc="${rest%%:*}"; port="${rest##*:}"
+    if [[ "$entry" != *=* || "$rest" != *:* || -z "$sub" || -z "$svc" || -z "$port" || ! "$port" =~ ^[0-9]+$ ]]; then
+      echo "sails: ignoring malformed route '$entry' (want sub=service:port)" >&2
+      continue
+    fi
+    printf '%s %s %s\n' "$sub" "$svc" "$port"
+  done
+}

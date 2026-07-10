@@ -41,6 +41,12 @@ ln -s "$PWD/bin/sails"         ~/.local/bin/sails
 ln -s "$PWD/skills/sail-worktree" ~/.claude/skills/
 # or
 cp -r skills/sail-worktree ~/.claude/skills/
+
+# 3. Enable bash tab-completion for worktree branches (optional)
+#    Auto-loaded by bash-completion when named after the command; symlink so
+#    the repo stays the source of truth.
+mkdir -p ~/.local/share/bash-completion/completions
+ln -s "$PWD/completions/sail-worktree" ~/.local/share/bash-completion/completions/sail-worktree
 ```
 
 Make sure `~/.local/bin` is on your `$PATH`. Both CLIs resolve through the symlink to
@@ -103,8 +109,9 @@ without extra RAM or boot time.
 | `adopt [--fresh] [--no-up] [--no-build]`                   | Wire the Sail infra (DB, ports, `COMPOSE_FILE`, compose override, frontend build, container up) onto the worktree you're **currently in** — everything `create` does except adding the git worktree. For the harness flow where the worktree was created and entered by `EnterWorktree`. Flags match `create`. Pair with `teardown`. |
 | `cleanup <branch> [--force] [--keep-db] [--delete-branch]` | Stop and remove the worktree container, drop its DB, and remove the git worktree. `--force` skips the uncommitted-changes safety check and force-removes the worktree (and, with `--delete-branch`, force-deletes the branch); `--keep-db` preserves the database; `--delete-branch` also removes the git branch. |
 | `teardown [<branch>] [--keep-db]`                          | Tear down a worktree's Sail infra (container + database) **without** removing the git worktree — the counterpart to `adopt`, leaving worktree removal to `ExitWorktree`. Defaults to the worktree you're in; `--keep-db` preserves the database. Run it before removing the worktree. |
-| `list`                                                     | List all active sail-worktrees.                                                                                                                                                                                                                                         |
+| `list`                                                     | List all active sail-worktrees, flagging orphaned containers whose worktree dir is gone.                                                                                                                                                                                 |
 | `ports`                                                    | Print each worktree branch with its assigned app port.                                                                                                                                                                                                                  |
+| `prune [--force]`                                          | Sweep leftovers from skipped teardowns: containers whose worktree dir no longer exists, worktree databases nothing references (sails-adopted neighbours' main DBs are excluded via `SAILS_ROOTS`), and undeletable leftover dirs. Dry-run by default — prints what it found; `--force` removes it. |
 | `up [<branch>]`                                            | Start (or restart) the app container for a worktree. Branch is optional — omit it to act on the worktree you're currently `cd`'d into.                                                                                                                                    |
 | `down [<branch>]`                                          | Stop the app container for a worktree. Branch optional (defaults to the current worktree).                                                                                                                                                                              |
 | `dev [<branch>]`                                           | Background the project's `composer dev` (Vite HMR + queue + reverb + schedule) inside the container, returning once Vite is ready. Branch optional (defaults to the current worktree). Starts the container first if needed. Logs to `storage/logs/swt-dev.log`; stops automatically on `down`/`cleanup`. Requires a `composer dev` script. |
@@ -127,6 +134,16 @@ override, frontend build, container up) — they differ only in **who makes the 
   files are reclaimed while the container is still up.
 
 Both leave the other's territory alone: `adopt`/`teardown` never call `git worktree add/remove`.
+
+`teardown` deletes `compose.sail-worktree.yaml`, so that file's presence reliably means "infra
+wired". Two safety nets build on that invariant, aimed at agents (especially lighter models)
+skipping steps:
+
+- **Hook guard** (`hooks/`): a Claude Code `PreToolUse` hook that *blocks* `ExitWorktree` while
+  the marker is present ("run `sail-worktree teardown` first"), plus an `EnterWorktree` reminder
+  to run `adopt`. See `hooks/README.md` for the settings snippet.
+- **`prune`**: if a teardown was skipped anyway, `sail-worktree prune` finds the orphaned
+  container/DB (dry run) and `prune --force` removes them.
 
 ## Routing: Traefik vs. ports
 
@@ -256,9 +273,22 @@ Subsequent `up`s just re-wire from the current `.env` and boot.
 | `list`                                      | List every project (running or stopped, discovered — no registry): slug, dir, status, URLs, DB port. |
 | `release [dir]`                             | Stop the stack and surgically un-wire (`.env` restored, marker + backup removed). `sail` works again. |
 | `proxy up\|down\|status`                    | Manage the shared Traefik proxy directly.                                                            |
+| `poweroff`                                  | Stop **every** running sails project and then the shared proxy — one command to tear the whole thing down. |
 | `--help` / `--version`                      | Show usage / print version.                                                                          |
 
 ## Notes
+
+**Worktree passthrough — `sails` is the single entrypoint from inside a worktree.** When you
+run `sails` from inside a linked git worktree, the worktree-scoped subcommands — `up`, `down`,
+`adopt`, `dev`, `ports`, `teardown`, `cleanup` — auto-forward to `sail-worktree`, so you can
+type the shorter `sails dev` (or `sails up`, …) instead of `sail-worktree dev`. It's exact
+delegation: `sails dev` in a worktree *is* `sail-worktree dev`, arguments and all. The overlap
+commands (`up`/`down`/`adopt`) forward too because they're meaningless as sails-project
+operations on a worktree. The genuinely sails-global commands — `list`, `proxy`, `poweroff`,
+`release` — never forward; they always act on main sails projects even when your cwd is a
+worktree. Detection is by git (a *linked* worktree, not the primary checkout), so nothing
+forwards from a main checkout or outside a repo. Set `SAILS_WORKTREE_BIN` if `sail-worktree`
+lives somewhere non-default.
 
 **The proxy comes up on its own.** `up` ensures the bundled Traefik proxy is running —
 you never start it by hand (`adopt` only wires the project; the proxy comes up on the
@@ -277,6 +307,31 @@ reuses the persisted port rather than re-picking.
 `COMPOSE_PROJECT_NAME` or `DB_DATABASE`. After `up`/`adopt`, `./vendor/bin/sail artisan …` and
 friends keep working unmodified — `COMPOSE_FILE` is wired into `.env` so Sail picks up the base
 compose file plus the sails override automatically.
+
+**Adapts to the services you actually have.** The generated override only special-cases
+services the project's compose defines. A project with **no `mysql` service** (a SQLite or
+Statamic app) gets no MySQL override and no reserved DB port — it adopts and boots cleanly
+instead of failing on a phantom, image-less `mysql` service. Likewise the Mailpit route is
+emitted only when a `mailpit` service exists. Nothing to configure — it's detected from the
+base compose.
+
+**Routing extra services (`SAILS_ROUTES`).** Beyond the app/Mailpit, a project may run its own
+containers — Etherpad, an object-store console, Adminer, … — that you want reachable by
+hostname (and *not* pinned to a fixed host port that collides across parallel projects).
+Declare them in `.env`:
+
+```
+SAILS_ROUTES="pads=etherpad:9001,storage=rustfs:9001"
+```
+
+Each `sub=service:port` makes `sails` attach that service to the shared `proxy` network, drop
+its host-port publish, and route `http://<sub>.<slug>.localhost` to `<port>`. So the example
+above serves Etherpad at `http://pads.<slug>.localhost` and the rustfs console at
+`http://storage.<slug>.localhost`. The app-facing wiring (e.g. `ETHERPAD_PUBLIC_URL`,
+`AWS_ENDPOINT`) stays yours to set in `.env` — `sails` only owns the routing. Malformed entries
+are skipped with a warning; the rest still apply. In a **worktree**, these extra services aren't
+re-run: the worktree app reaches the main stack's copy over the shared network (same as Redis
+and object storage), so no per-worktree route is needed.
 
 > **Caveat:** a *stopped* project outside `SAILS_ROOTS` (default `~/htdocs`) is invisible
 > to `list` and its reserved MySQL port is not seen by the allocator, so that port could be

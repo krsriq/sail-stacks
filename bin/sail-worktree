@@ -20,6 +20,18 @@ swt_pick_infra_network() { # PROXY_NET (stdin: one network name per line) -> fir
   grep -vxF -e bridge -e host -e none -e "$1" | head -n1
 }
 
+# Select the containers this tool started from `docker ps` output. stdin lines:
+# NAME\tWORKING_DIR\tCONFIG_FILES (compose labels). Ours are exactly those whose compose
+# config_files label names compose.sail-worktree.yaml — sails projects (compose.sails.yaml),
+# the proxy, and unrelated containers all fall through. Pure (no Docker).
+swt_wt_containers() { # (stdin) -> NAME\tDIR lines
+  local name dir cfgs
+  while IFS=$'\t' read -r name dir cfgs; do
+    [[ "$cfgs" == *compose.sail-worktree.yaml* ]] || continue
+    printf '%s\t%s\n' "$name" "$dir"
+  done
+}
+
 # Parse the app hostname from a project override's Traefik Host rules. Multiple rules
 # exist (app + reverb); the app host has the FEWEST dot-labels (reverb is a subdomain of
 # it), so pick that. Reads the file only — no Docker.
@@ -284,7 +296,9 @@ _db_root_pw() { env_get "$(_main_env)" DB_PASSWORD; }
 
 db_exec_sql() { # SQL
   local svc; svc="$(db_service)"
-  dc_main exec -T -e MYSQL_PWD="$(_db_root_pw)" "$svc" mysql -uroot -e "$1"
+  # -N (skip column names): callers consume raw values (grep -x, prune's DB sweep);
+  # DDL/DML callers produce no output, so suppressing headers is safe everywhere.
+  dc_main exec -T -e MYSQL_PWD="$(_db_root_pw)" "$svc" mysql -N -uroot -e "$1"
 }
 
 db_create() { # NAME
@@ -313,11 +327,12 @@ sail-worktree — git worktrees for Laravel Sail that share the main stack's inf
 
 Usage:
   sail-worktree create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]
-  sail-worktree adopt [--fresh] [--no-up] [--no-build] [--force]   # wire Sail infra onto the CURRENT worktree (--force re-wires: regenerate the override, reuse the DB)
+  sail-worktree adopt [--fresh] [--no-up] [--no-build] [--force]   # wire Sail infra onto the CURRENT worktree (--force re-wires + reuses the DB; --force --fresh drops it and migrates empty)
   sail-worktree cleanup <branch> [--force] [--keep-db] [--delete-branch]
   sail-worktree teardown [<branch>] [--keep-db]          # tear down infra; leave the git worktree
   sail-worktree list
   sail-worktree ports
+  sail-worktree prune [--force]   # sweep orphaned containers/DBs left by skipped teardowns (dry-run without --force)
   sail-worktree up [<branch>]     # branch optional: defaults to the worktree you're in
   sail-worktree down [<branch>]
   sail-worktree dev [<branch>]    # background `composer dev` (vite/queue/reverb) for browser work
@@ -391,7 +406,7 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
   if [[ "$reuse_db" == 1 ]]; then
     # Re-wire (adopt --force) where the per-worktree DB still exists (e.g. teardown --keep-db):
     # keep its data as-is rather than recreating/cloning over it.
-    echo "==> reusing existing database $newdb"
+    echo "==> reusing existing database $newdb (data may be stale — 'adopt --force --fresh' for a clean one)"
   else
     echo "==> creating database $newdb"
     db_create "$newdb"
@@ -552,10 +567,21 @@ cmd_adopt() {
   net="$(resolve_network)" || return 1
   db_exec_sql "SELECT 1;" >/dev/null 2>&1 || { echo "adopt: MySQL unreachable (is 'sail up -d' running in main?)" >&2; return 1; }
   if db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$newdb';" 2>/dev/null | grep -qxF "$newdb"; then
-    # An existing DB is a collision on a first adopt, but on --force re-wire it's the worktree's
-    # own DB (teardown --keep-db, or override deleted by hand) — reuse it instead of failing.
-    if [[ "$force" == 1 ]]; then reuse_db=1
-    else echo "adopt: database '$newdb' already exists — drop it or pick another branch (or re-wire with --force to reuse it)." >&2; return 1; fi
+    # An existing DB is a collision on a first adopt, but on --force it's this branch's own
+    # leftover (teardown --keep-db, or a skipped cleanup) — reuse it, or with --fresh drop it
+    # and start clean rather than silently serving stale data.
+    if [[ "$force" == 1 && "$fresh" == 1 ]]; then
+      echo "==> dropping existing database $newdb (--force --fresh)"
+      db_drop "$newdb"
+    elif [[ "$force" == 1 ]]; then
+      reuse_db=1
+    else
+      echo "adopt: database '$newdb' already exists — likely left over from an earlier worktree of this branch (skipped cleanup, or teardown --keep-db)." >&2
+      echo "  Reuse its (possibly stale) data:  sail-worktree adopt --force" >&2
+      echo "  Start clean instead:              sail-worktree adopt --force --fresh   (drops it, migrates empty)" >&2
+      echo "  Sweep ALL leftovers first:        sail-worktree prune" >&2
+      return 1
+    fi
   fi
 
   trap 'echo "adopt failed mid-flow. To recover: run '\''sail-worktree teardown'\'' in this worktree." >&2' ERR
@@ -707,6 +733,9 @@ cmd_teardown() {
   local wt; IFS=$'\t' read -r wt branch < <(resolve_wt_branch teardown "$branch") || return 1
 
   _teardown_infra "$wt" "$branch" "$keep_db"
+  # Remove the override marker: "compose.sail-worktree.yaml present" now reliably means
+  # "infra wired" — hooks and prune key on it. Re-wire later with 'adopt --force'.
+  rm -f "$wt/compose.sail-worktree.yaml"
   echo "torn down Sail infra for ${branch:-$wt} (container$([[ "$keep_db" == 0 ]] && echo " + database"))."
   echo "  The git worktree is left in place — remove it with the harness (ExitWorktree),"
   echo "  or 'sail-worktree cleanup $branch' if it was made by 'create'."
@@ -737,6 +766,117 @@ _mount_stale() { # SLUG -> 0 (stale) | 1 (clean / not running)
   grep -qF '//deleted /var/www/html ' "/proc/$pid/mountinfo"
 }
 
+# ---------- prune (orphans from skipped teardowns) ----------
+
+# A dir is a live worktree when it exists and git agrees it is a checkout root. Dirs left
+# behind by a half-failed removal (root-owned files) fail the rev-parse and count as dead.
+_dir_is_live_worktree() { # DIR
+  [[ -d "$1" ]] || return 1
+  local top; top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  [[ "$top" == "$(cd "$1" && pwd -P)" ]]
+}
+
+_docker_wt_ps() { # all containers (incl. stopped) with the labels swt_wt_containers keys on
+  docker ps -a --format '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null
+}
+
+# Containers this tool started whose worktree dir is no longer a live checkout — i.e. the
+# worktree was removed (ExitWorktree/`git worktree remove`) without `teardown` first.
+_orphan_containers() { # -> NAME\tDIR lines
+  local name dir
+  while IFS=$'\t' read -r name dir; do
+    _dir_is_live_worktree "$dir" && continue
+    printf '%s\t%s\n' "$name" "$dir"
+  done < <(_docker_wt_ps | swt_wt_containers)
+}
+
+# Databases legitimately in use: main's, every registered worktree's, and the main DB of
+# every sails-adopted project under SAILS_ROOTS (shared-infra neighbours whose names could
+# otherwise collide with this project's `<maindb>_<slug>` worktree pattern).
+_dbs_in_use() {
+  env_get "$(_main_env)" DB_DATABASE
+  local d
+  while IFS= read -r d; do
+    [[ -f "$d/.env" ]] && env_get "$d/.env" DB_DATABASE
+  done < <(list_worktree_paths)
+  local IFS=':' r
+  for r in ${SAILS_ROOTS:-}; do
+    for d in "$r"/*/; do
+      [[ -f "${d}compose.sails.yaml" && -f "${d}.env" ]] && env_get "${d}.env" DB_DATABASE
+    done
+  done
+  return 0
+}
+
+# Sweep leftovers from skipped teardowns: containers whose worktree dir is gone, worktree
+# databases nothing references, and undeletable leftover dirs. Dry-run by default so an
+# agent (or human) reviews the list; --force removes. This is the safety net for the
+# harness flow's failure mode where ExitWorktree ran before `sail-worktree teardown`.
+cmd_prune() {
+  local force=0
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --force) force=1;;
+    *) echo "prune: unknown argument $1" >&2; return 2;;
+  esac; shift; done
+
+  local maindir; maindir="$(main_checkout_dir)" \
+    || { echo "prune: could not determine main checkout (run inside a Sail project)" >&2; return 1; }
+
+  local orphan_cts; orphan_cts="$(_orphan_containers)"
+
+  local maindb orphan_dbs=""
+  maindb="$(env_get "$maindir/.env" DB_DATABASE)"
+  if [[ -n "$maindb" ]] && db_exec_sql "SELECT 1;" >/dev/null 2>&1; then
+    orphan_dbs="$(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE '${maindb}\\_%';" 2>/dev/null \
+      | grep -vxF -f <(_dbs_in_use | sed '/^$/d') || true)"
+  else
+    echo "prune: MySQL unreachable — skipping the database sweep (run 'sail up -d' in main and re-run)." >&2
+  fi
+
+  if [[ -z "$orphan_cts" && -z "$orphan_dbs" ]]; then echo "prune: nothing to prune."; return 0; fi
+
+  local name dir db
+  [[ -n "$orphan_cts" ]] && {
+    echo "orphaned containers (worktree dir gone or dead):"
+    while IFS=$'\t' read -r name dir; do printf '  %s  (was %s)\n' "$name" "$dir"; done <<<"$orphan_cts"
+  }
+  [[ -n "$orphan_dbs" ]] && {
+    echo "orphaned databases (no worktree references them — verify none belongs to another project):"
+    while IFS= read -r db; do printf '  %s\n' "$db"; done <<<"$orphan_dbs"
+  }
+
+  if [[ "$force" == 0 ]]; then
+    echo ""
+    echo "Dry run — nothing removed. Re-run as 'sail-worktree prune --force' to remove the above."
+    return 0
+  fi
+
+  while IFS=$'\t' read -r name dir; do
+    [[ -z "$name" ]] && continue
+    echo "==> removing container $name"
+    # Reclaim root-owned files while the container can still do it (no-op if stopped).
+    [[ -n "$dir" && -d "$dir" ]] \
+      && docker exec -u root "$name" chown -R "$(id -u):$(id -g)" /var/www/html >/dev/null 2>&1 || true
+    docker rm -f "$name" >/dev/null 2>&1 || echo "warning: could not remove container $name" >&2
+    # A leftover dir (removal blocked by root-owned files) — only delete when it carries
+    # our marker, so an unrelated path in a stale label can never be wiped.
+    if [[ -n "$dir" && -d "$dir" && -f "$dir/compose.sail-worktree.yaml" ]]; then
+      echo "==> deleting leftover dir $dir"
+      docker run --rm -v "$dir:/wt" busybox chown -R "$(id -u):$(id -g)" /wt >/dev/null 2>&1 || true
+      rm -rf "$dir" 2>/dev/null || echo "warning: could not delete $dir" >&2
+    fi
+  done <<<"$orphan_cts"
+  git -C "$maindir" worktree prune 2>/dev/null || true
+
+  while IFS= read -r db; do
+    [[ -z "$db" ]] && continue
+    echo "==> dropping database $db"
+    db_drop "$db" || echo "warning: could not drop DB $db" >&2
+  done <<<"$orphan_dbs"
+
+  echo "prune: complete."
+}
+
 cmd_list() {
   local main; main="$(main_checkout_dir)"
   printf '%-22s %-30s %-8s %-28s %-8s %s\n' BRANCH DIR APP_PORT DB STATUS URL
@@ -750,6 +890,12 @@ cmd_list() {
     printf '%-22s %-30s %-8s %-28s %-8s %s\n' "$branch" "$d" \
       "$(env_get "$d/.env" APP_PORT)" "$(env_get "$d/.env" DB_DATABASE)" "$(_running "$slug")" "$(worktree_url "$d")"
   done < <(list_worktree_paths)
+  local orph; orph="$(_orphan_containers)"
+  if [[ -n "$orph" ]]; then
+    echo ""
+    echo "orphaned containers (worktree dir gone — run 'sail-worktree prune'):"
+    while IFS=$'\t' read -r d branch; do printf '  %s  (was %s)\n' "$d" "$branch"; done <<<"$orph"
+  fi
 }
 
 cmd_ports() {
@@ -848,7 +994,7 @@ main() {
   case "$sub" in
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sail-worktree %s\n' "$SWT_VERSION"; return 0 ;;
-    create|adopt|cleanup|teardown|list|ports|up|down|dev) "cmd_$sub" "$@" ;;
+    create|adopt|cleanup|teardown|list|ports|prune|up|down|dev) "cmd_$sub" "$@" ;;
     *) printf 'sail-worktree: unknown command "%s"\n\n' "$sub" >&2; usage >&2; return 2 ;;
   esac
 }

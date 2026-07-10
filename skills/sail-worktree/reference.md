@@ -22,7 +22,11 @@ hand:
   optional; from inside the worktree, run them bare and they act on the current branch.
 - Live dev stack (Vite HMR + queue + reverb + schedule): `sail-worktree dev [<branch>]`.
 - Re-wire in place (regenerate `compose.sail-worktree.yaml`, e.g. after a `sail-worktree` upgrade or
-  a `teardown`): `sail-worktree adopt --force` — reuses the existing DB instead of recreating it.
+  a `teardown`, which deletes that file): `sail-worktree adopt --force` — reuses the existing DB
+  instead of recreating it; add `--fresh` to drop it and migrate an empty one instead.
+- Sweep leftovers from skipped teardowns (orphaned containers, unreferenced worktree DBs,
+  undeletable leftover dirs): `sail-worktree prune` prints what it found (dry run);
+  `sail-worktree prune --force` removes it. `list` also flags orphaned containers.
 
 ## If something fails
 - "main app not running" / "MySQL unreachable": run `sail up -d` in the main checkout, retry.
@@ -31,6 +35,10 @@ hand:
   hand-rolled `git worktree` + a second full stack.
 - After the user runs `sail down && sail up -d` on main: run `sail-worktree up <branch>` to
   reconnect the worktree to the recreated network.
+- `adopt` says the database already exists: it's leftover from an earlier worktree of the same
+  branch. Prefer `adopt --force --fresh` (drop + migrate clean) unless the user wants that old
+  data — then `adopt --force` reuses it as-is. Surface which you chose. If several leftovers
+  have piled up, run `sail-worktree prune` first.
 
 ## Browser / Playwright testing
 Before driving the app in a real browser (Playwright, manual UI verification), run

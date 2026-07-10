@@ -20,6 +20,8 @@ SAILS_ROOTS="${SAILS_ROOTS:-$HOME/htdocs}"
 SAILS_DB_BASE="${SAILS_DB_BASE:-33000}"       # band start (band is 900 wide -> 33000-33899)
 SAILS_DB_SPAN="${SAILS_DB_SPAN:-900}"
 SAILS_VITE_BASE="${SAILS_VITE_PORT_BASE:-5500}" # disjoint from SWT_VITE_PORT_BASE (5274)
+# Sibling worktree CLI — `list` nests its per-project output. Overridable; skipped if absent.
+SAILS_WORKTREE_BIN="${SAILS_WORKTREE_BIN:-$SAILS_ROOT_DIR/bin/sail-worktree}"
 
 # ---------- discovery + port allocation ----------
 
@@ -27,6 +29,16 @@ SAILS_VITE_BASE="${SAILS_VITE_PORT_BASE:-5500}" # disjoint from SWT_VITE_PORT_BA
 sails_db_seed() { # SLUG -> int in [SAILS_DB_BASE, SAILS_DB_BASE+SAILS_DB_SPAN-1]
   local h; h="$(swt_short_hash "$1")"           # 6 hex
   printf '%s' "$(( SAILS_DB_BASE + (16#$h % SAILS_DB_SPAN) ))"
+}
+
+# Does the base compose define a top-level service named SVC? Greps the resolved base compose
+# (Docker isn't required — render runs with the stack down). Matches an indented "svc:" key,
+# the flat shape Sail's compose files use; `image: 'mysql:8.4'` and `MYSQL_*` env keys don't
+# match (they don't start with the bare lowercase service name after indentation).
+sails_has_service() { # DIR SVC -> 0 if present
+  local d="$1" svc="$2" base
+  base="$(detect_compose_file "$d")" || return 1
+  grep -qE "^[[:space:]]+${svc}:[[:space:]]*$" "$d/$base" 2>/dev/null
 }
 
 # Adopted projects = dirs under SAILS_ROOTS (colon-separated) holding the marker file.
@@ -55,40 +67,95 @@ sails_alloc_vite_port() { # -> port
   allocate_port VITE_PORT "$SAILS_VITE_BASE" _sails_project_dirs
 }
 
+# A project that runs several Vite dev servers (or one whose port it hardcodes) can list the
+# exact loopback ports to publish via SAILS_VITE_PORTS="5173,5174" — sails then publishes those
+# verbatim instead of the single auto-allocated VITE_PORT. Pure: strips surrounding quotes (as
+# parse_routes does), splits on commas, keeps only numeric entries, and emits a space list.
+sails_vite_ports() { # SPEC -> "PORT PORT ..." (empty if unset/none valid)
+  local spec="$1" entry out=""
+  [[ "$spec" == \"*\" ]] && spec="${spec#\"}" && spec="${spec%\"}"
+  [[ "$spec" == \'*\' ]] && spec="${spec#\'}" && spec="${spec%\'}"
+  local IFS=,
+  for entry in $spec; do
+    entry="${entry//[[:space:]]/}"
+    [[ -z "$entry" ]] && continue
+    if [[ ! "$entry" =~ ^[0-9]+$ ]]; then
+      echo "sails: ignoring non-numeric SAILS_VITE_PORTS entry '$entry'" >&2; continue
+    fi
+    out+="${out:+ }$entry"
+  done
+  printf '%s' "$out"
+}
+
+# Does the project use Laravel Reverb? Signalled by any REVERB_* key in .env (a fresh install
+# without Reverb has none). Gates the reverb.<host> Traefik route so DB/Vite-only projects
+# don't get a dead router.
+sails_has_reverb() { # DIR -> 0 if reverb configured
+  grep -qE '^REVERB_' "$1/.env" 2>/dev/null
+}
+
 # Pure function of its args — regenerated on every adopt/up so .env is the single source
 # of truth. Compose UNIONS service-level networks, so listing only `proxy` here keeps the
 # base `sail` net (for mysql/redis/mailpit reachability) while adding proxy for routing.
-render_sails_override() { # APPSVC APPHOST REVERBHOST ROUTER REVERBBIND VITEPORT DBPORT
-  local appsvc="$1" apphost="$2" reverbhost="$3" router="$4" reverbbind="$5" vite="$6" dbport="$7"
+# HAS_MYSQL/HAS_MAILPIT/HAS_REVERB gate those blocks (a project may not define them, e.g. a
+# SQLite/Statamic app, or one without Reverb); all default to present so legacy callers are
+# unchanged. VITEPORTS is a space-separated list — one loopback publish per Vite dev server,
+# so a project with several (e.g. app + site on distinct ports) exposes them all.
+# ROUTES is the raw SAILS_ROUTES spec ("sub=service:port,...") — one Traefik-routed block
+# is emitted per entry, mirroring mailpit (join proxy, drop host publish, route by hostname).
+render_sails_override() { # APPSVC APPHOST REVERBHOST ROUTER REVERBBIND VITEPORTS DBPORT [HAS_MYSQL=1] [HAS_MAILPIT=1] [ROUTES] [HAS_REVERB=1]
+  local appsvc="$1" apphost="$2" reverbhost="$3" router="$4" reverbbind="$5" viteports="$6" dbport="$7"
+  local has_mysql="${8:-1}" has_mailpit="${9:-1}" routes="${10:-}" has_reverb="${11:-1}"
   local pk="$SAILS_PROXY_KEY" pn="$SAILS_PROXY_NETWORK"
 
   printf 'networks:\n  %s:\n    external: true\n    name: %s\n' "$pk" "$pn"
   printf 'services:\n'
 
-  # App: keep Vite on its loopback port (HMR), drop the redundant APP_PORT:80 publish
-  # (HTTP is via Traefik). !override replaces the whole ports list, so the retained
+  # App: keep each Vite dev server on its loopback port (HMR), drop the redundant APP_PORT:80
+  # publish (HTTP is via Traefik). !override replaces the whole ports list, so every retained
   # Vite entry is restated explicitly — a bare !reset [] would unpublish Vite too.
   printf '  %s:\n' "$appsvc"
   printf '    networks:\n      - %s\n' "$pk"
-  printf '    ports: !override\n      - "127.0.0.1:%s:%s"\n' "$vite" "$vite"
+  printf '    ports: !override\n'
+  local vp
+  for vp in $viteports; do printf '      - "127.0.0.1:%s:%s"\n' "$vp" "$vp"; done
   printf '    labels:\n'
   printf "      - 'traefik.enable=true'\n"
   printf "      - 'traefik.docker.network=%s'\n" "$pn"
   traefik_labels "$router" "$apphost" 80
-  traefik_labels "${router}-reverb" "$reverbhost" "$reverbbind"
+  [[ "$has_reverb" == 1 ]] && traefik_labels "${router}-reverb" "$reverbhost" "$reverbbind"
 
   # Mailpit: route the dashboard by hostname; SMTP stays internal (app reaches mailpit:1025).
-  printf '  mailpit:\n'
-  printf '    networks:\n      - %s\n' "$pk"
-  printf '    ports: !reset []\n'
-  printf '    labels:\n'
-  printf "      - 'traefik.enable=true'\n"
-  printf "      - 'traefik.docker.network=%s'\n" "$pn"
-  traefik_labels "${router}-mailpit" "mailpit.${apphost}" 8025
+  if [[ "$has_mailpit" == 1 ]]; then
+    printf '  mailpit:\n'
+    printf '    networks:\n      - %s\n' "$pk"
+    printf '    ports: !reset []\n'
+    printf '    labels:\n'
+    printf "      - 'traefik.enable=true'\n"
+    printf "      - 'traefik.docker.network=%s'\n" "$pn"
+    traefik_labels "${router}-mailpit" "mailpit.${apphost}" 8025
+  fi
 
   # MySQL: the sole host port, auto-allocated and loopback-bound. Not routed (raw TCP).
-  printf '  mysql:\n'
-  printf '    ports: !override\n      - "127.0.0.1:%s:3306"\n' "$dbport"
+  if [[ "$has_mysql" == 1 ]]; then
+    printf '  mysql:\n'
+    printf '    ports: !override\n      - "127.0.0.1:%s:3306"\n' "$dbport"
+  fi
+
+  # Extra routed services (SAILS_ROUTES): each mirrors mailpit — join proxy, drop the host
+  # publish (routed via Traefik, so no host-port collisions across parallel projects), and
+  # route <sub>.<apphost> -> <port>. The router id reuses the app's already-unique base.
+  local sub svc port
+  while read -r sub svc port; do
+    [[ -z "$sub" ]] && continue
+    printf '  %s:\n' "$svc"
+    printf '    networks:\n      - %s\n' "$pk"
+    printf '    ports: !reset []\n'
+    printf '    labels:\n'
+    printf "      - 'traefik.enable=true'\n"
+    printf "      - 'traefik.docker.network=%s'\n" "$pn"
+    traefik_labels "${router}-${sub}" "${sub}.${apphost}" "$port"
+  done < <(parse_routes "$routes")
 }
 
 # ---------- .env / marker wiring (first-run ordering: gitignore -> backup -> env_set) ----------
@@ -118,14 +185,17 @@ sails_compose_file_env() { # DIR -> "base:compose.sails.yaml"
 
 # Write sails-owned keys IN PLACE. Never touches COMPOSE_PROJECT_NAME/DB_DATABASE, so the
 # existing Compose project name — and its <project>_sail-mysql volume — are preserved.
-sails_write_env() { # DIR SLUG DBPORT VITEPORT
-  local d="$1" slug="$2" dbport="$3" vite="$4" env="$1/.env"
+sails_write_env() { # DIR SLUG DBPORT VITEPORT [HAS_MYSQL=1] [WRITE_VITE=1]
+  local d="$1" slug="$2" dbport="$3" vite="$4" has_mysql="${5:-1}" write_vite="${6:-1}" env="$1/.env"
   local host reverbhost sd
   host="$(swt_host_label "$slug").localhost"
   reverbhost="reverb.$host"
   env_set "$env" APP_URL "http://$host"
-  env_set "$env" FORWARD_DB_PORT "$dbport"
-  env_set "$env" VITE_PORT "$vite"
+  # A DB-less project (no mysql service, e.g. SQLite/Statamic) reserves no host port; drop any
+  # stale key so `list`/the port allocator don't treat a phantom port as reserved.
+  if [[ "$has_mysql" == 1 ]]; then env_set "$env" FORWARD_DB_PORT "$dbport"; else env_unset "$env" FORWARD_DB_PORT; fi
+  # Skip VITE_PORT when the project declares its own ports via SAILS_VITE_PORTS (WRITE_VITE=0).
+  [[ "$write_vite" == 1 ]] && env_set "$env" VITE_PORT "$vite"
   # VITE_REVERB_* rewrite is gated on the project actually using Reverb (parity w/ sail-worktree).
   if [[ -n "$(env_get "$env" VITE_REVERB_HOST)" || -n "$(env_get "$env" VITE_REVERB_PORT)" ]]; then
     env_set "$env" VITE_REVERB_HOST "$reverbhost"
@@ -227,7 +297,7 @@ cmd_proxy() {
   local action="${1:-status}"
   case "$action" in
     up)     sails_ensure_proxy && echo "proxy: up" ;;
-    down)   ( cd "$SAILS_PROXY_DIR" && docker compose -f compose.traefik.yaml down ) && echo "proxy: down" ;;
+    down)   sails_proxy_down && echo "proxy: down" ;;
     status) if _sails_proxy_up; then echo "proxy: running (a container serves :80 on '$SAILS_PROXY_NETWORK')";
             else echo "proxy: not running"; fi ;;
     *) echo "proxy: expected up|down|status" >&2; return 2 ;;
@@ -262,8 +332,18 @@ sails_db_port_free() { # PORT DIR -> 0 if free
 # Decide DB + Vite ports. Reuse persisted values on a normal re-run; re-pick on --force;
 # honor an explicit --db-port (validated). On --force, clear this project's own reserved
 # FORWARD_DB_PORT before re-picking so the allocator doesn't bump off the current port.
-sails_resolve_ports() { # DIR SLUG FORCE DBPORT_OVERRIDE -> "dbport\tviteport"
-  local d="$1" slug="$2" force="$3" override="$4" env="$1/.env" dbport vite
+sails_resolve_ports() { # DIR SLUG FORCE DBPORT_OVERRIDE [HAS_MYSQL=1] -> "dbport\tviteport"
+  local d="$1" slug="$2" force="$3" override="$4" has_mysql="${5:-1}" env="$1/.env" dbport vite
+  # No mysql service => no host DB port at all (dbport stays empty; render/env skip it).
+  if [[ "$has_mysql" != 1 ]]; then
+    vite="$(env_get "$env" VITE_PORT)"
+    if [[ -z "$vite" || "$force" == 1 ]]; then
+      [[ "$force" == 1 ]] && env_unset "$env" VITE_PORT
+      vite="$(sails_alloc_vite_port)"
+    fi
+    printf '\t%s\n' "$vite"
+    return 0
+  fi
   if [[ -n "$override" ]]; then
     sails_db_port_free "$override" "$d" || { echo "sails: --db-port $override is already in use." >&2; return 1; }
     dbport="$override"
@@ -287,11 +367,29 @@ sails_resolve_ports() { # DIR SLUG FORCE DBPORT_OVERRIDE -> "dbport\tviteport"
 sails_wire() { # DIR FORCE DBPORT_OVERRIDE
   local d="$1" force="$2" override="$3" slug dbport vite host reverbhost router reverbbind
   slug="$(swt_slugify "$(basename "$d")")"
-  IFS=$'\t' read -r dbport vite < <(sails_resolve_ports "$d" "$slug" "$force" "$override") || return 1
+
+  # Adapt to the services the project actually defines: gate the mysql/mailpit blocks (and DB
+  # port allocation) on their presence, so a DB-less app (SQLite/Statamic) doesn't get a mysql
+  # override for a service that isn't there (which Compose rejects as image-less).
+  local has_mysql=0 has_mailpit=0
+  sails_has_service "$d" mysql && has_mysql=1
+  sails_has_service "$d" mailpit && has_mailpit=1
+
+  # Split on the tab via parameter expansion, NOT `read -r a b`: a DB-less project returns an
+  # empty dbport (leading tab), and `read` with a whitespace IFS would trim it and shift vite
+  # into dbport. `%%`/`##` keep the empty field intact.
+  local pair; pair="$(sails_resolve_ports "$d" "$slug" "$force" "$override" "$has_mysql")" || return 1
+  dbport="${pair%%$'\t'*}"; vite="${pair##*$'\t'}"
+
+  # A project managing its own Vite ports (SAILS_VITE_PORTS) publishes those verbatim and keeps
+  # its own VITE_PORT untouched; otherwise sails owns the single auto-allocated VITE_PORT.
+  local custom_vports; custom_vports="$(sails_vite_ports "$(env_get "$d/.env" SAILS_VITE_PORTS)")"
+  local vports write_vite=1
+  if [[ -n "$custom_vports" ]]; then vports="$custom_vports"; write_vite=0; else vports="$vite"; fi
 
   sails_gitignore "$d"
   sails_backup_env "$d"
-  sails_write_env "$d" "$slug" "$dbport" "$vite"
+  sails_write_env "$d" "$slug" "$dbport" "$vite" "$has_mysql" "$write_vite"
 
   host="$(swt_host_label "$slug").localhost"
   reverbhost="reverb.$host"
@@ -299,8 +397,10 @@ sails_wire() { # DIR FORCE DBPORT_OVERRIDE
   reverbbind="$(env_get "$d/.env" REVERB_SERVER_PORT)"
   [[ -z "$reverbbind" ]] && reverbbind="$(env_get "$d/.env" REVERB_PORT)"
   [[ -z "$reverbbind" ]] && reverbbind=8080
-  render_sails_override "$SAILS_APP_SERVICE" "$host" "$reverbhost" "$router" "$reverbbind" "$vite" "$dbport" \
-    > "$d/compose.sails.yaml"
+  local routes; routes="$(env_get "$d/.env" SAILS_ROUTES)"
+  local has_reverb=0; sails_has_reverb "$d" && has_reverb=1
+  render_sails_override "$SAILS_APP_SERVICE" "$host" "$reverbhost" "$router" "$reverbbind" "$vports" "$dbport" \
+    "$has_mysql" "$has_mailpit" "$routes" "$has_reverb" > "$d/compose.sails.yaml"
 
   # Report a superseded hand-rolled override (now inert because COMPOSE_FILE excludes it).
   local ov; if ov="$(detect_project_override "$d")"; then
@@ -327,7 +427,8 @@ cmd_adopt() {
   sails_wire "$dir" "$force" "$dbport"
   echo "adopted $dir"
   echo "  App:     http://$(swt_host_label "$(swt_slugify "$(basename "$dir")")").localhost"
-  echo "  MySQL:   127.0.0.1:$(env_get "$dir/.env" FORWARD_DB_PORT)"
+  local adb; adb="$(env_get "$dir/.env" FORWARD_DB_PORT)"
+  [[ -n "$adb" ]] && echo "  MySQL:   127.0.0.1:$adb"
   echo "  Boot it: sails up $dir"
 }
 
@@ -356,12 +457,18 @@ _sails_dir_running() { # DIR -> 0 if any container of this project is up
 }
 
 sails_print_urls() { # DIR
-  local d="$1" slug host
+  local d="$1" slug host dbport sub svc port
   slug="$(swt_host_label "$(swt_slugify "$(basename "$d")")")"; host="$slug.localhost"
   echo "  App:     http://$host"
-  echo "  Mailpit: http://mailpit.$host"
-  echo "  MySQL:   127.0.0.1:$(env_get "$d/.env" FORWARD_DB_PORT)   (existing DB, unchanged)"
-  echo "  Reverb:  reverb.$host"
+  sails_has_service "$d" mailpit && echo "  Mailpit: http://mailpit.$host"
+  dbport="$(env_get "$d/.env" FORWARD_DB_PORT)"
+  [[ -n "$dbport" ]] && echo "  MySQL:   127.0.0.1:$dbport   (existing DB, unchanged)"
+  local vports; vports="$(sails_vite_ports "$(env_get "$d/.env" SAILS_VITE_PORTS)")"
+  [[ -n "$vports" ]] && echo "  Vite:    ${vports// /, } (loopback)"
+  sails_has_reverb "$d" && echo "  Reverb:  reverb.$host"
+  while read -r sub svc port; do
+    [[ -n "$sub" ]] && printf '  %-8s http://%s.%s   (-> %s:%s)\n' "$sub:" "$sub" "$host" "$svc" "$port"
+  done < <(parse_routes "$(env_get "$d/.env" SAILS_ROUTES)")
 }
 
 cmd_up() {
@@ -412,12 +519,34 @@ cmd_down() {
   echo "down: $(basename "$dir")"
 }
 
+# Nest a sails project's git worktrees under its `list` row by reusing the real
+# `sail-worktree list` (SWT_MAIN_DIR anchors it to this project, wherever we're run from).
+# Its output is: header, a "(main)" row (redundant with the sails row above — dropped), then
+# one row per worktree. Only sail-worktree-managed worktrees are listed, so an unmanaged repo
+# or a project with no worktrees prints nothing. INDENT prefixes every emitted line.
+sails_print_worktrees() { # DIR INDENT
+  local dir="$1" pad="$2" out hdr rows line
+  [[ -x "$SAILS_WORKTREE_BIN" ]] || return 0
+  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  out="$(SWT_MAIN_DIR="$dir" "$SAILS_WORKTREE_BIN" list 2>/dev/null)" || return 0
+  rows="$(printf '%s\n' "$out" | tail -n +3)"          # drop header + (main)
+  [[ -n "${rows//[[:space:]]/}" ]] || return 0          # no worktrees -> silent
+  hdr="$(printf '%s\n' "$out" | head -n1)"
+  printf '%sworktrees:\n' "$pad"
+  printf '%s%s\n' "$pad" "$hdr"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && printf '%s%s\n' "$pad" "$line"
+  done <<< "$rows"
+  return 0
+}
+
 cmd_list() {
   printf '%-20s %-34s %-8s %-30s %-30s %s\n' SLUG DIR STATUS APP MAILPIT DB_PORT
   local slug dir st app mp db
   while IFS=$'\t' read -r slug dir st app mp db; do
     [[ -z "$slug" ]] && continue
     printf '%-20s %-34s %-8s %-30s %-30s %s\n' "$slug" "$dir" "$st" "$app" "$mp" "$db"
+    sails_print_worktrees "$dir" '    '
   done < <(sails_list_rows)
 }
 
@@ -442,6 +571,43 @@ cmd_release() {
   echo "released $dir — plain 'sail' works again; database data left intact."
 }
 
+# Stop the proxy stack (idempotent — a no-op if it isn't running). Shared by
+# `proxy down` and `poweroff`.
+sails_proxy_down() {
+  ( cd "$SAILS_PROXY_DIR" && docker compose -f compose.traefik.yaml down )
+}
+
+# Global shutdown, à la `ddev poweroff`: `down` every RUNNING sails-managed project,
+# then stop the shared proxy. Only running projects are touched — stopped ones are
+# already down, and adopting-but-idle stacks needn't be started just to stop them.
+cmd_poweroff() {
+  local dir stopped=0
+  while IFS= read -r dir; do
+    [[ -n "$dir" ]] || continue
+    echo "==> stopping $(basename "$dir")"
+    if [[ -f "$dir/compose.sails.yaml" ]]; then
+      sails_dc "$dir" down \
+        || echo "warning: 'docker compose down' didn't complete cleanly for $dir — check 'docker ps'." >&2
+    else
+      # Running under a sails config whose marker has since vanished — best-effort down
+      # via whatever COMPOSE_FILE the .env still points at.
+      ( cd "$dir" && docker compose down ) \
+        || echo "warning: couldn't cleanly stop $dir (marker missing) — check 'docker ps'." >&2
+    fi
+    stopped=$((stopped+1))
+  done < <(_sails_running_dirs)
+
+  [[ "$stopped" == 0 ]] && echo "no running sails projects."
+
+  if _sails_proxy_up; then
+    echo "==> stopping shared Traefik proxy"
+    sails_proxy_down
+  else
+    echo "proxy: not running"
+  fi
+  echo "poweroff: complete"
+}
+
 usage() {
   cat <<'EOF'
 sails — run multiple main Laravel Sail projects concurrently (hostname routing +
@@ -451,14 +617,37 @@ Usage:
   sails up [dir] [-d] [--db-port <n>]   # ensure proxy, adopt on first run, boot FOREGROUND
   sails down [dir]                       # stop the project stack (proxy untouched)
   sails adopt [dir] [--force] [--db-port <n>]  # wire only (no boot); --force re-picks ports
-  sails list                             # every project: slug, dir, running?, URLs, DB port
+  sails list                             # every project (+ nested sail-worktree list): slug, dir, running?, URLs, DB port
   sails release [dir]                    # down + un-wire (.env reverted, marker removed)
   sails proxy up|down|status             # manage the shared Traefik proxy
+  sails poweroff                         # stop ALL running sails projects + the proxy
   sails --help | --version
+
+Inside a git worktree, worktree-scoped subcommands — up, down, adopt, dev, ports,
+teardown, cleanup — auto-forward to sail-worktree (so `sails dev` there is exactly
+`sail-worktree dev`). list/proxy/poweroff/release always stay sails-global.
 
 After `up`/`adopt`, plain `sail artisan`/`sail composer` keep working (COMPOSE_FILE is
 wired into .env). Hostnames: http://<slug>.localhost, mailpit.<slug>.localhost,
-reverb.<slug>.localhost. MySQL: 127.0.0.1:<auto-port>.
+reverb.<slug>.localhost. MySQL: 127.0.0.1:<auto-port> (omitted for DB-less projects).
+
+sails adapts to the services a project actually defines: the mysql/mailpit blocks and the
+reverb.<slug> route are emitted only when present, so a DB-less app (SQLite/Statamic) or a
+project without Reverb adopts cleanly.
+
+To route extra services (Etherpad, an object-store console, ...) through Traefik, declare
+them in .env:
+
+  SAILS_ROUTES="pads=etherpad:9001,storage=rustfs:9001"
+
+Each `sub=service:port` gets http://<sub>.<slug>.localhost -> that service's port.
+
+A project running several Vite dev servers, or one whose Vite port is hardcoded (ignores
+VITE_PORT), can publish the exact loopback ports it uses instead of sails' single auto port:
+
+  SAILS_VITE_PORTS="5173,5174"
+
+sails then publishes 127.0.0.1:<port>:<port> for each and leaves VITE_PORT untouched.
 
 Env overrides: SAILS_ROOTS (~/htdocs), SAILS_APP_SERVICE (laravel.test),
   SAILS_PROXY_NETWORK (proxy), SAILS_DB_BASE (33000), SAILS_DB_SPAN (900),
@@ -466,12 +655,50 @@ Env overrides: SAILS_ROOTS (~/htdocs), SAILS_APP_SERVICE (laravel.test),
 EOF
 }
 
+# ---------- worktree passthrough ----------
+
+# Subcommands that act on a git worktree rather than a main sails project. When sails is run
+# from inside a linked worktree, these forward verbatim to sail-worktree — so `sails dev`,
+# `sails up`, etc. Just Work there without retyping the longer binary. up/down/adopt overlap
+# with sails's own commands but are meaningless on a worktree, so forwarding is the safe read;
+# list/proxy/poweroff/release deliberately stay sails-global even inside a worktree.
+_sails_worktree_routed() { # SUB -> 0 if it should forward when in a worktree
+  case "$1" in
+    up|down|adopt|dev|ports|teardown|cleanup) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 0 (true) when cwd is a git *linked* worktree, not the primary checkout. A linked worktree's
+# git dir (.git/worktrees/<name>) differs from the common dir (the primary .git); in the main
+# checkout the two are identical. Both are canonicalized so symlinked paths compare equal. A
+# non-git cwd or any git failure => not a worktree (falls through to sails's own dispatch).
+_sails_in_worktree() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+  local gd cd
+  # --git-dir / --git-common-dir are git-2.5-safe (the tool's stated minimum); each may print a
+  # relative or absolute path, so canonicalize both via cd+pwd before comparing.
+  gd="$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || return 1
+  cd="$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || return 1
+  [[ "$gd" != "$cd" ]]
+}
+
 main() {
-  local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
+  local sub="${1:-}"
+  # Transparent worktree passthrough: inside a linked worktree, worktree-scoped subcommands
+  # exec sail-worktree (which owns worktree infra) instead of running as sails. Guarded by BOTH
+  # the routed-set check and an actual-worktree check, so sails-global commands and any
+  # non-worktree cwd fall straight through to the dispatch below.
+  if [[ -n "$sub" ]] && _sails_worktree_routed "$sub" && _sails_in_worktree; then
+    [[ -x "$SAILS_WORKTREE_BIN" ]] \
+      || { echo "sails: '$sub' is a worktree command, but sail-worktree isn't at $SAILS_WORKTREE_BIN (set SAILS_WORKTREE_BIN)." >&2; return 1; }
+    exec "$SAILS_WORKTREE_BIN" "$@"
+  fi
+  [[ $# -gt 0 ]] && shift || true
   case "$sub" in
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sails %s\n' "$SAILS_VERSION"; return 0 ;;
-    up|down|adopt|list|release|proxy) "cmd_$sub" "$@" ;;
+    up|down|adopt|list|release|proxy|poweroff) "cmd_$sub" "$@" ;;
     *) printf 'sails: unknown command "%s"\n\n' "$sub" >&2; usage >&2; return 2 ;;
   esac
 }
