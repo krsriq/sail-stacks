@@ -142,6 +142,16 @@ emit_disabled_infra() { # SVC... -> disable each infra service via a profile
   done
 }
 
+# Emit the app service's per-worktree TEST-DB env (see wire_worktree_env). Reads the SWT_APP_TEST_DB
+# seam so the render functions keep their signatures (and the render unit tests stay unaffected):
+# empty => nothing emitted, so non-test projects and plain `render_override` output are byte-identical
+# to before. Map style + single quotes match Sail's own `environment:` block; Compose merges it onto
+# the base, preserving WWWUSER etc. Must be called INSIDE the app service block, before other keys.
+emit_app_test_env() {
+  [[ -n "${SWT_APP_TEST_DB:-}" ]] || return 0
+  printf "    environment:\n      TEST_DB_DATABASE: '%s'\n" "$SWT_APP_TEST_DB"
+}
+
 render_override() { # NETKEY NET APPSVC INFRA...
   local netkey="$1" net="$2" appsvc="$3"; shift 3
   printf 'networks:\n  %s:\n    external: true\n    name: %s\n' "$netkey" "$net"
@@ -150,6 +160,7 @@ render_override() { # NETKEY NET APPSVC INFRA...
   # service referencing a profiled (inactive) service makes the whole project invalid.
   # The app still reaches main's infra over the shared external network by hostname.
   printf '  %s:\n    depends_on: !reset null\n' "$appsvc"
+  emit_app_test_env
   emit_disabled_infra "$@"
 }
 
@@ -166,6 +177,7 @@ render_traefik_override() { # NETKEY NET APPSVC PROXYKEY PROXYNET APPHOST REVERB
   printf 'services:\n'
   printf '  %s:\n' "$appsvc"
   printf '    depends_on: !reset null\n'
+  emit_app_test_env
   printf '    networks:\n      - %s\n      - %s\n' "$netkey" "$proxykey"
   printf '    labels:\n'
   printf "      - 'traefik.enable=true'\n"
@@ -278,6 +290,52 @@ configure_worktree_urls() { # ENVFILE MODE SLUG BASE APP_PORT REVERB_FWD_PORT
   fi
 }
 
+# ---------- test-database isolation (pure; reads files only) ----------
+# Laravel test runs use a SEPARATE database (RefreshDatabase drops+remigrates it), selected under
+# APP_ENV=testing from .env.testing — NOT from .env, so the runtime DB remap alone leaves every
+# worktree sharing the one test DB on the shared MySQL. We isolate it by injecting a per-worktree
+# TEST_DB_DATABASE into the app container's real environment; .env.testing resolves DB_DATABASE
+# from ${TEST_DB_DATABASE}, so only the test path (not dev runtime, which reads .env) is affected.
+
+# The base name of the project's test database, read from main's .env.testing. Prefers the
+# parametrized TEST_DB_DATABASE (the indirection var this tool drives); falls back to a literal
+# DB_DATABASE for not-yet-parametrized projects. Prints nothing (status 1) when there's no mysql
+# test DB worth isolating: no .env.testing, a sqlite test connection, or an unresolved ${...} with
+# no TEST_DB_DATABASE default behind it.
+main_test_db() { # MAINDIR -> base test db name (status 1 if none / not applicable)
+  local dir="$1" envt="$1/.env.testing" conn name
+  [[ -f "$envt" ]] || return 1
+  conn="$(env_get "$envt" DB_CONNECTION)"
+  [[ "$conn" == sqlite ]] && return 1
+  name="$(env_get "$envt" TEST_DB_DATABASE)"
+  [[ -z "$name" ]] && name="$(env_get "$envt" DB_DATABASE)"
+  [[ -z "$name" || "$name" == *'${'* ]] && return 1
+  printf '%s' "$name"
+}
+
+# Warn when the per-worktree TEST_DB_DATABASE injection won't actually reach the test run — i.e.
+# the project hasn't been wired for it. Two ways it's defeated: .env.testing pins DB_DATABASE to a
+# literal (doesn't read ${TEST_DB_DATABASE}), or a phpunit.xml <env name="DB_DATABASE"> hardcodes
+# it (higher precedence than .env.testing, so it overrides the injection). Reads files only.
+warn_test_isolation() { # MAINDIR
+  local dir="$1" dbline f
+  dbline="$(env_get "$dir/.env.testing" DB_DATABASE)"
+  if [[ "$dbline" != *'${TEST_DB_DATABASE'* ]]; then
+    echo "warning: .env.testing pins DB_DATABASE=$dbline literally, so per-worktree test isolation" >&2
+    echo "         won't take effect. Make it read the injected var — add a default line and a ref:" >&2
+    echo "           TEST_DB_DATABASE=$dbline" >&2
+    echo "           DB_DATABASE=\"\${TEST_DB_DATABASE}\"" >&2
+  fi
+  for f in phpunit.xml phpunit.xml.dist; do
+    [[ -f "$dir/$f" ]] || continue
+    grep -q 'name="DB_DATABASE"' "$dir/$f" 2>/dev/null && {
+      echo "warning: $f hardcodes <env name=\"DB_DATABASE\"> — it overrides the per-worktree test DB." >&2
+      echo "         Remove that line so .env.testing's \${TEST_DB_DATABASE} wins." >&2
+    }
+    break   # phpunit.xml shadows phpunit.xml.dist; only the effective one matters.
+  done
+}
+
 # ---------- discovery + docker/db seams ----------
 
 main_checkout_dir() {
@@ -371,7 +429,11 @@ db_exec_sql() { # SQL
   local svc; svc="$(db_service)"
   # -N (skip column names): callers consume raw values (grep -x, prune's DB sweep);
   # DDL/DML callers produce no output, so suppressing headers is safe everywhere.
-  dc_main exec -T -e MYSQL_PWD="$(_db_root_pw)" "$svc" mysql -N -uroot -e "$1"
+  # </dev/null: the query is passed via -e, so this exec never needs stdin — and WITHOUT the
+  # redirect `docker compose exec -T` would read from whatever stdin it inherits, swallowing the
+  # remaining lines when db_exec_sql/db_drop run inside a `while read … done < <(…)` loop (see
+  # db_drop_test_children and prune's drop loop, which would otherwise process only the 1st row).
+  dc_main exec -T -e MYSQL_PWD="$(_db_root_pw)" "$svc" mysql -N -uroot -e "$1" </dev/null
 }
 
 db_create() { # NAME
@@ -383,6 +445,27 @@ db_create() { # NAME
     && db_exec_sql "GRANT ALL PRIVILEGES ON \`$1\`.* TO '$user'@'%'; FLUSH PRIVILEGES;"
 }
 db_drop()   { db_exec_sql "DROP DATABASE IF EXISTS \`$1\`;"; } # NAME
+
+# Idempotent create + grant for a per-worktree TEST database. Test DBs hold only migrated /
+# RefreshDatabase data (throwaway), so a re-wire (adopt --force) just reuses the existing one —
+# hence CREATE IF NOT EXISTS rather than the hard collision failure db_create raises. No clone:
+# the suite migrates it fresh.
+db_ensure() { # NAME
+  db_exec_sql "CREATE DATABASE IF NOT EXISTS \`$1\`;"
+  local user; user="$(env_get "$(_main_env)" DB_USERNAME)"
+  [[ -n "$user" && "$user" != root ]] \
+    && db_exec_sql "GRANT ALL PRIVILEGES ON \`$1\`.* TO '$user'@'%'; FLUSH PRIVILEGES;"
+}
+
+# Drop a test DB's Laravel `--parallel` children — ParaTest names them <base>_test_<token>
+# (e.g. testing_wt_test_1..N). Called on teardown so a worktree's per-token DBs don't leak.
+# Best-effort; the LIKE anchors on the worktree's OWN base, so a sibling/main base is never hit.
+db_drop_test_children() { # BASE
+  local child
+  while IFS= read -r child; do
+    [[ -n "$child" ]] && db_drop "$child"
+  done < <(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE '$1\\_test\\_%';" 2>/dev/null || true)
+}
 
 db_clone() { # SRC DST
   local svc pw; svc="$(db_service)"; pw="$(_db_root_pw)"
@@ -487,6 +570,20 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
     echo "==> creating database $newdb"
     db_create "$newdb"
     if [[ "$fresh" == 0 ]]; then echo "==> cloning data from $maindb"; db_clone "$maindb" "$newdb"; fi
+  fi
+
+  # Per-worktree TEST database. Independent of the runtime DB above and of reuse_db — test DBs are
+  # throwaway (RefreshDatabase migrates them fresh), so we ensure it idempotently every wire. The
+  # name flows to the app container via emit_app_test_env, which reads this dynamically-scoped local
+  # during the render calls below (bash locals are visible to callees). Skipped for projects with
+  # no mysql test DB (main_test_db returns 1). Persisted to .env so teardown/prune/list can find it.
+  local SWT_APP_TEST_DB="" test_base
+  if test_base="$(main_test_db "$maindir")"; then
+    SWT_APP_TEST_DB="${test_base}_${slug}"
+    echo "==> ensuring test database $SWT_APP_TEST_DB"
+    db_ensure "$SWT_APP_TEST_DB"
+    env_set "$wt/.env" SWT_TEST_DB_DATABASE "$SWT_APP_TEST_DB"
+    warn_test_isolation "$maindir"
   fi
 
   # Worktree override: external network(s) + disabled infra. native mode adds proxy routing.
@@ -729,13 +826,23 @@ _teardown_infra() { # WT BRANCH KEEP_DB
   else docker rm -f "${slug}-${appsvc}-1" >/dev/null 2>&1 || true; fi
 
   if [[ "$keep_db" == 0 ]]; then
-    local newdb maindb
+    local newdb maindb testdb maintestdb
     newdb="$(env_get "$wt/.env" DB_DATABASE || true)"
     maindb="$(env_get "$(_main_env)" DB_DATABASE || true)"
     if [[ -n "$newdb" && "$newdb" == "$maindb" ]]; then
       echo "  worktree DB_DATABASE ($newdb) matches the main database — refusing to drop it (interrupted create?)." >&2
     elif [[ -n "$newdb" ]]; then
       db_drop "$newdb" || echo "warning: could not drop DB $newdb (MySQL unreachable?)" >&2
+    fi
+    # Per-worktree TEST DB (wire_worktree_env persisted its name). Same guard as the runtime DB:
+    # never drop the shared/main test DB, only this worktree's own.
+    testdb="$(env_get "$wt/.env" SWT_TEST_DB_DATABASE || true)"
+    maintestdb="$(main_test_db "$(main_checkout_dir)" 2>/dev/null || true)"
+    if [[ -n "$testdb" && "$testdb" == "$maintestdb" ]]; then
+      echo "  worktree test DB ($testdb) matches the main test database — refusing to drop it." >&2
+    elif [[ -n "$testdb" ]]; then
+      db_drop "$testdb" || echo "warning: could not drop test DB $testdb (MySQL unreachable?)" >&2
+      db_drop_test_children "$testdb"   # Laravel --parallel per-token DBs (<testdb>_test_<n>)
     fi
   fi
 }
@@ -866,22 +973,42 @@ _orphan_containers() { # -> NAME\tDIR lines
   done < <(_docker_wt_ps | swt_wt_containers)
 }
 
-# Databases legitimately in use: main's, every registered worktree's, and the main DB of
-# every sails-adopted project under SAILS_ROOTS (shared-infra neighbours whose names could
-# otherwise collide with this project's `<maindb>_<slug>` worktree pattern).
+# Databases legitimately in use: main's runtime + test DB, every registered worktree's runtime +
+# per-worktree test DB, and the runtime + test DB of every sails-adopted project under SAILS_ROOTS
+# (shared-infra neighbours whose names could otherwise collide with this project's `<db>_<slug>`
+# worktree patterns). Test DBs are folded in so the prune sweep never drops a live `testing_<slug>`.
 _dbs_in_use() {
-  env_get "$(_main_env)" DB_DATABASE
+  local maind; maind="$(main_checkout_dir)"
+  env_get "$maind/.env" DB_DATABASE
+  main_test_db "$maind" 2>/dev/null || true
   local d
   while IFS= read -r d; do
-    [[ -f "$d/.env" ]] && env_get "$d/.env" DB_DATABASE
+    [[ -f "$d/.env" ]] || continue
+    env_get "$d/.env" DB_DATABASE
+    env_get "$d/.env" SWT_TEST_DB_DATABASE
   done < <(list_worktree_paths)
   local IFS=':' r
   for r in ${SAILS_ROOTS:-}; do
     for d in "$r"/*/; do
-      [[ -f "${d}compose.sails.yaml" && -f "${d}.env" ]] && env_get "${d}.env" DB_DATABASE
+      [[ -f "${d}compose.sails.yaml" && -f "${d}.env" ]] || continue
+      env_get "${d}.env" DB_DATABASE
+      main_test_db "${d%/}" 2>/dev/null || true
     done
   done
   return 0
+}
+
+# WHERE clause for prune's orphan-DB sweep (pure/testable). Sweeps the runtime worktree pattern
+# (<maindb>_<slug>) and worktree test BASES (<testbase>_<slug>), but EXCLUDES <testbase>_test_% —
+# those are Laravel `--parallel` databases (the main checkout's own, recreated every run; and any
+# worktree's ephemeral per-token ones), which prune must never treat as orphans. teardown drops a
+# specific worktree's parallel children directly (db_drop_test_children).
+_prune_db_where() { # MAINDB [TESTBASE]
+  local maindb="$1" testbase="${2:-}" w
+  w="SCHEMA_NAME LIKE '${maindb}\\_%'"
+  [[ -n "$testbase" ]] \
+    && w="$w OR (SCHEMA_NAME LIKE '${testbase}\\_%' AND SCHEMA_NAME NOT LIKE '${testbase}\\_test\\_%')"
+  printf '%s' "$w"
 }
 
 # Sweep leftovers from skipped teardowns: containers whose worktree dir is gone, worktree
@@ -900,10 +1027,11 @@ cmd_prune() {
 
   local orphan_cts; orphan_cts="$(_orphan_containers)"
 
-  local maindb orphan_dbs=""
+  local maindb testbase orphan_dbs=""
   maindb="$(env_get "$maindir/.env" DB_DATABASE)"
+  testbase="$(main_test_db "$maindir" 2>/dev/null || true)"
   if [[ -n "$maindb" ]] && db_exec_sql "SELECT 1;" >/dev/null 2>&1; then
-    orphan_dbs="$(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE '${maindb}\\_%';" 2>/dev/null \
+    orphan_dbs="$(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE $(_prune_db_where "$maindb" "$testbase");" 2>/dev/null \
       | grep -vxF -f <(_dbs_in_use | sed '/^$/d') || true)"
   else
     echo "prune: MySQL unreachable — skipping the database sweep (run 'sail up -d' in main and re-run)." >&2
