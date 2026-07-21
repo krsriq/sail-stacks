@@ -42,18 +42,9 @@ sails_has_service() { # DIR SVC -> 0 if present
 }
 
 # Adopted projects = dirs under SAILS_ROOTS (colon-separated) holding the marker file.
-# The generated compose.sails.yaml IS the marker; no registry.
-_sails_project_dirs() {
-  local root d
-  local IFS=:
-  for root in $SAILS_ROOTS; do
-    [[ -d "$root" ]] || continue
-    for d in "$root"/*/; do
-      [[ -f "${d}compose.sails.yaml" ]] && printf '%s\n' "${d%/}"
-    done
-  done
-  return 0
-}
+# The generated compose.sails.yaml IS the marker; no registry. Shared with sail-worktree
+# (which folds these into its reservation pool) via lib's sails_project_dirs.
+_sails_project_dirs() { sails_project_dirs; }
 
 # Free DB port at/after the slug's seed, skipping every discovered project's reserved
 # FORWARD_DB_PORT and anything host-bound. Walks past the band top if saturated.
@@ -94,24 +85,13 @@ sails_publish_env() { # DIR -> raw SAILS_PUBLISH spec (SAILS_VITE_PORTS kept as 
   printf '%s' "$v"
 }
 
-# Every numeric *_PORT value across adopted projects' .envs (plus DIR's own, which may not be
-# adopted yet on first wire). Deliberately key-agnostic: over-reserving a few numbers is free,
-# and it makes cross-key collisions (A's VITE_SITE_PORT vs B's VITE_PORT) impossible.
-_sails_all_port_values() { # DIR
-  { _sails_project_dirs; printf '%s\n' "$1"; } | sort -u | while IFS= read -r d; do
-    [[ -f "$d/.env" ]] || continue
-    grep -hE '^[A-Za-z_]*PORT=[0-9]+$' "$d/.env" 2>/dev/null | cut -d= -f2
-  done | tr '\n' ' '
-}
-
+# Key-agnostic generic port allocation now lives in lib (shared with sail-worktree). sails
+# reserves against its adopted projects; the cross-key logic and rationale are in
+# lib/sail-common.sh's alloc_generic_port. (Residual: sails doesn't scan projects' worktrees,
+# so a STOPPED worktree's custom port isn't reserved here — a running one is still caught by
+# the host-bind probe. sail-worktree's own allocator dodges siblings + sails projects.)
 sails_alloc_generic_port() { # SEED DIR -> first port >= SEED free of all *_PORT reservations + host binds
-  local cand="$1" dir="$2"
-  while :; do
-    cand="$(next_free_port "$cand" $(_sails_all_port_values "$dir"))"
-    if _host_bound "$cand"; then cand=$(( cand + 1 )); continue; fi
-    break
-  done
-  printf '%s' "$cand"
+  alloc_generic_port "$1" "$2" _sails_project_dirs
 }
 
 # Build the publish list ("SVC HOSTPORT CONTAINERPORT" lines) from the base compose's own
@@ -691,6 +671,8 @@ Usage:
   sails proxy up|down|status             # manage the shared Traefik proxy
   sails poweroff                         # stop ALL running sails projects + the proxy
   sails --help | --version
+  sails <anything else>                  # forwarded to plain `sail` (vendor/bin/sail ->
+                                         # docker compose): artisan, npm, ps, logs, shell, ...
 
 Worktrees (more sails on the same boat) — forwarded to the sail-worktree backend:
   sails worktree <cmd> [args...]         # canonical form, forwards VERBATIM (alias: wt) —
@@ -725,6 +707,24 @@ Env overrides: SAILS_ROOTS (~/htdocs), SAILS_APP_SERVICE (laravel.test),
   SAILS_PROXY_NETWORK (proxy), SAILS_DB_BASE (33000), SAILS_DB_SPAN (900),
   SAILS_VITE_PORT_BASE (5500).
 EOF
+}
+
+# ---------- sail fallback ----------
+
+# Resolve the plain `sail` binary for the unknown-command fallback. SAILS_SAIL_BIN
+# short-circuits (tests stub it; power users pin it); otherwise the project-local
+# vendor/bin/sail — from cwd, then the git toplevel so subdirectories work — then PATH.
+sails_find_sail() {
+  if [[ -n "${SAILS_SAIL_BIN:-}" ]]; then
+    [[ -x "$SAILS_SAIL_BIN" ]] && printf '%s' "$SAILS_SAIL_BIN"
+    return
+  fi
+  if [[ -x vendor/bin/sail ]]; then printf '%s' "$PWD/vendor/bin/sail"; return 0; fi
+  local top
+  if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [[ -x "$top/vendor/bin/sail" ]]; then
+    printf '%s' "$top/vendor/bin/sail"; return 0
+  fi
+  command -v sail
 }
 
 # ---------- worktree passthrough ----------
@@ -790,7 +790,18 @@ main() {
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sails %s\n' "$SAILS_VERSION"; return 0 ;;
     up|down|adopt|list|release|proxy|poweroff) "cmd_$sub" "$@" ;;
-    *) printf 'sails: unknown command "%s"\n\n' "$sub" >&2; usage >&2; return 2 ;;
+    *)
+      # Not a sails command -> forward the ORIGINAL argv to plain `sail`, which itself
+      # falls through to docker compose — so `sails artisan|npm|ps|logs ...` Just Works.
+      # Plain invocation (not exec): main is also called as a sourced function in tests.
+      local sail_bin
+      if sail_bin="$(sails_find_sail)"; then
+        echo "sails: '$sub' is not a sails command — forwarding to sail" >&2
+        "$sail_bin" "$sub" "$@"
+        return
+      fi
+      printf 'sails: unknown command "%s" (and no vendor/bin/sail here to forward to)\n\n' "$sub" >&2
+      usage >&2; return 2 ;;
   esac
 }
 

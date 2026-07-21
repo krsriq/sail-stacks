@@ -61,6 +61,35 @@ assert_status 1 project_wants_traefik "$td/no"
 mkdir -p "$td/none"   # no override file at all
 assert_status 1 project_wants_traefik "$td/none"
 
+# Sails-adopted project: Traefik labels live in compose.sails.yaml, referenced from .env's
+# COMPOSE_FILE (there is NO compose.override.yaml). Detection must follow COMPOSE_FILE.
+# Regression for worktrees silently falling back to localhost:port ports mode.
+mkdir -p "$td/sails"
+printf 'services:\n  laravel.test:\n    image: nginx\n' > "$td/sails/docker-compose.yml"
+cat > "$td/sails/compose.sails.yaml" <<'EOF'
+services:
+  laravel.test:
+    labels:
+      - 'traefik.enable=true'
+      - 'traefik.http.routers.app.rule=Host(`app.localhost`)'
+  mailpit:
+    labels:
+      - 'traefik.enable=true'
+      - 'traefik.http.routers.app-mailpit.rule=Host(`mailpit.app.localhost`)'
+EOF
+printf 'COMPOSE_FILE=docker-compose.yml:compose.sails.yaml\n' > "$td/sails/.env"
+# traefik_scan_files follows COMPOSE_FILE and lists the sails overlay.
+assert_contains "$(traefik_scan_files "$td/sails")" "$td/sails/compose.sails.yaml" \
+  "scan_files follows COMPOSE_FILE to compose.sails.yaml"
+assert_status 0 project_wants_traefik "$td/sails"      # intent found in compose.sails.yaml
+assert_eq "app.localhost" "$(traefik_host_from_override "$td/sails")" "host from sails overlay picks app over mailpit"
+
+# COMPOSE_FILE with NO Traefik intent (plain sail): still no false positive.
+mkdir -p "$td/sails-plain"
+printf 'services:\n  laravel.test:\n    image: nginx\n' > "$td/sails-plain/docker-compose.yml"
+printf 'COMPOSE_FILE=docker-compose.yml\n' > "$td/sails-plain/.env"
+assert_status 1 project_wants_traefik "$td/sails-plain"
+
 # traefik_decide: pure truth table.
 assert_eq "native"        "$(traefik_decide yes yes)" "decide native"
 assert_eq "fallback-warn" "$(traefik_decide yes no)"  "decide fallback"

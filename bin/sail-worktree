@@ -32,18 +32,39 @@ swt_wt_containers() { # (stdin) -> NAME\tDIR lines
   done
 }
 
-# Parse the app hostname from a project override's Traefik Host rules. Multiple rules
-# exist (app + reverb); the app host has the FEWEST dot-labels (reverb is a subdomain of
-# it), so pick that. Reads the file only — no Docker.
+# The main project's compose overlays to SCAN for Traefik intent. A sails-adopted project
+# declares its routing labels in compose.sails.yaml (referenced from .env's COMPOSE_FILE), NOT
+# in a compose.override.yaml — so detection must follow COMPOSE_FILE when present and only fall
+# back to the conventional override filename otherwise. Emits one existing file path per line.
+# Scanning-only on purpose: this deliberately does NOT feed compose_flags/compose_file_env,
+# which must keep emitting just the base+override so a worktree's COMPOSE_FILE never references
+# an untracked compose.sails.yaml that isn't present in the worktree.
+traefik_scan_files() { # DIR (stdout: file paths, one per line)
+  local dir="$1" cf f ov
+  cf="$(env_get "$dir/.env" COMPOSE_FILE)"
+  if [[ -n "$cf" ]]; then
+    local IFS=':'
+    for f in $cf; do [[ -f "$dir/$f" ]] && printf '%s\n' "$dir/$f"; done
+    return 0
+  fi
+  ov="$(detect_project_override "$dir")" && printf '%s\n' "$dir/$ov"
+  return 0
+}
+
+# Parse the app hostname from a project's active Traefik Host rules. Multiple rules exist
+# (app + reverb); the app host has the FEWEST dot-labels (reverb is a subdomain of it), so pick
+# that. Reads the overlay files only (see traefik_scan_files) — no Docker.
 traefik_host_from_override() { # DIR -> host (status 1 if none)
-  local dir="$1" ov
-  ov="$(detect_project_override "$dir")" || return 1
+  local dir="$1"; local -a files
+  mapfile -t files < <(traefik_scan_files "$dir")
+  [[ ${#files[@]} -gt 0 ]] || return 1
   local best="" best_dots="" h dots
   while IFS= read -r h; do
     [[ -z "$h" ]] && continue
     dots="${h//[^.]/}"; dots="${#dots}"
     if [[ -z "$best" || "$dots" -lt "$best_dots" ]]; then best="$h"; best_dots="$dots"; fi
-  done < <(grep -oE 'Host\(`[^`]+`\)' "$dir/$ov" 2>/dev/null | sed -E 's/^Host\(`//; s/`\)$//')
+    # -h: with multiple files grep would prefix 'file:' onto each match and corrupt the host.
+  done < <(grep -hoE 'Host\(`[^`]+`\)' "${files[@]}" 2>/dev/null | sed -E 's/^Host\(`//; s/`\)$//')
   [[ -n "$best" ]] || return 1
   printf '%s' "$best"
 }
@@ -57,13 +78,17 @@ traefik_base_domain() { # DIR -> domain (status 1 if none)
   traefik_host_from_override "$dir"
 }
 
-# Signal 1 (project-scoped intent): does THIS project's override opt into Traefik? Reads the
-# project's own override text only — a parallel ddev project can't inject a false positive.
+# Signal 1 (project-scoped intent): does THIS project opt into Traefik? Reads the project's own
+# active overlay text only (see traefik_scan_files, which follows COMPOSE_FILE so a sails-adopted
+# project's compose.sails.yaml counts) — a parallel ddev project can't inject a false positive.
 project_wants_traefik() { # DIR -> status 0 if intent present
-  local dir="$1" ov
-  ov="$(detect_project_override "$dir")" || return 1
-  grep -q 'traefik.enable=true' "$dir/$ov" 2>/dev/null \
-    && grep -q 'Host(`' "$dir/$ov" 2>/dev/null
+  local dir="$1"; local -a files
+  mapfile -t files < <(traefik_scan_files "$dir")
+  [[ ${#files[@]} -gt 0 ]] || return 1
+  # Both signals across the active overlays (enable label + a Host rule) — same-file coupling
+  # isn't required: sails splits neither, but a project could put them in separate overlays.
+  grep -qs 'traefik.enable=true' "${files[@]}" 2>/dev/null \
+    && grep -qs 'Host(`' "${files[@]}" 2>/dev/null
 }
 
 # Signal 2 (host availability): is the shared Traefik proxy network up? Keyed on the network
@@ -162,6 +187,54 @@ _all_checkout_dirs() {
   local m; m="$(main_checkout_dir)"
   printf '%s\n' "$m"
   list_worktree_paths | grep -vxF "$m" || true
+}
+
+# Reservation pool for a worktree's custom-port allocation: this project's checkouts (main +
+# siblings) UNION every adopted sails project. Running stacks are already excluded by the
+# host-bind probe in alloc_generic_port; folding in sails projects additionally dodges a
+# STOPPED neighbour's reserved port. (Other projects' stopped worktrees stay out of scope — a
+# rare residual; a re-adopt reallocates if it ever bites.)
+_wt_reservation_dirs() {
+  _all_checkout_dirs
+  sails_project_dirs
+}
+
+# Port vars sail-worktree already assigns a per-worktree value — the generic publish sweep must
+# leave these alone. APP_PORT/VITE_PORT are set in wire_worktree_env; the reverb trio is owned
+# by set_reverb_env / configure_worktree_urls (REVERB_SERVER_PORT/REVERB_PORT deliberately stay
+# cloned from main so the in-container bind and the :8080 forward target still agree).
+_SWT_MANAGED_PORT_VARS=" APP_PORT VITE_PORT FORWARD_REVERB_PORT REVERB_SERVER_PORT REVERB_PORT "
+
+# Give every OTHER host publish on the app service its own per-worktree port. The base compose
+# is cloned from main, so a project-custom published port (a second Vite via VITE_SITE_PORT, an
+# extra dev server, ...) arrives pinned to MAIN's value and would collide the moment both stacks
+# run. For each app-service publish whose host side is a remappable '${VAR:-default}', allocate a
+# free port (reserved against main, siblings, and sails projects) and persist it. Infra services
+# are disabled in the worktree, so their publishes are inert — skipped via svc != appsvc. A host
+# port that CAN'T be remapped from .env (a bare literal, or an unset var with no default) is
+# reported loudly: the worktree override doesn't reset the base ports: list, so it will collide.
+remap_extra_publishes() { # WT APPSVC
+  local wt="$1" appsvc="$2" svc htok ctok var seed newport
+  while read -r svc htok ctok; do
+    [[ "$svc" == "$appsvc" ]] || continue
+    if [[ "$htok" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([0-9]+))?\}$ ]]; then
+      var="${BASH_REMATCH[1]}"
+      [[ "$_SWT_MANAGED_PORT_VARS" == *" $var "* ]] && continue
+      if ! seed="$(resolve_port_token "$htok" "$wt/.env")"; then
+        echo "warning: app publishes '$htok' but \$$var is unset with no default — can't assign" >&2
+        echo "         a per-worktree port; it may collide with the main stack." >&2
+        continue
+      fi
+      newport="$(alloc_generic_port "$seed" "$wt" _wt_reservation_dirs)"
+      env_set "$wt/.env" "$var" "$newport"
+      echo "==> remapped \$$var $seed -> $newport (per-worktree publish)"
+    else
+      echo "warning: app publishes a hardcoded host port '$htok:$ctok' that sail-worktree can't" >&2
+      echo "         remap (no \${VAR} to override) — it WILL collide with the main stack when" >&2
+      echo "         both run. Change the compose ports line to a '\${SOME_PORT:-$htok}:$ctok'" >&2
+      echo "         shape so each worktree gets its own port." >&2
+    fi
+  done < <(sails_compose_ports "$wt")
 }
 
 # Point a worktree's Reverb at a per-worktree HOST-forward port while leaving the in-container
@@ -388,6 +461,9 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
   env_set "$wt/.env" APP_PORT "$app_port"
   env_set "$wt/.env" VITE_PORT "$vite_port"
   configure_worktree_urls "$wt/.env" "$mode" "$slug" "$base" "$app_port" "$reverb_port"
+  # Re-home any project-custom app publishes (beyond APP/VITE/reverb) so they don't collide
+  # with the main stack they were cloned from. Runs after the managed vars above are set.
+  remap_extra_publishes "$wt" "$appsvc"
   env_set "$wt/.env" DB_DATABASE "$newdb"
   env_set "$wt/.env" REDIS_PREFIX "${slug}_"
   env_set "$wt/.env" CACHE_PREFIX "$slug"

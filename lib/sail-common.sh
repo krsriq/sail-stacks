@@ -140,6 +140,52 @@ allocate_port() { # KEY BASE DIRSRC
   printf '%s' "$cand"
 }
 
+# ---------- key-agnostic (generic) port reservation ----------
+# allocate_port reserves against ONE key across projects; the helpers below reserve against
+# EVERY numeric *_PORT key. That's what lets a project's bespoke publish (a second Vite via
+# VITE_SITE_PORT, an extra dev server, ...) avoid collision with any other key's port — a
+# fixed key list can't. Both sails (over its projects) and sail-worktree (over its checkouts
+# + sails projects) allocate through this, so the two tools honor one another's reservations.
+
+# Adopted sails projects: dirs under SAILS_ROOTS (colon-separated, default ~/htdocs) holding
+# the compose.sails.yaml marker. Defined here so sail-worktree can fold sails projects into
+# its reservation pool without duplicating the glob. Yields nothing when no roots exist.
+sails_project_dirs() {
+  local root d roots="${SAILS_ROOTS:-$HOME/htdocs}"
+  local IFS=:
+  for root in $roots; do
+    [[ -d "$root" ]] || continue
+    for d in "$root"/*/; do
+      [[ -f "${d}compose.sails.yaml" ]] && printf '%s\n' "${d%/}"
+    done
+  done
+  return 0
+}
+
+# Every numeric *_PORT value across the .envs enumerated by DIRSRC (a function name, as
+# allocate_port takes), plus DIR's own .env (which may not be enumerated yet on first wire).
+# Deliberately key-agnostic — over-reserving a few numbers is free.
+_all_port_values() { # DIR DIRSRC
+  local dir="$1" dirsrc="$2"
+  { "$dirsrc"; printf '%s\n' "$dir"; } | sort -u | while IFS= read -r d; do
+    [[ -f "$d/.env" ]] || continue
+    grep -hE '^[A-Za-z_]*PORT=[0-9]+$' "$d/.env" 2>/dev/null | cut -d= -f2
+  done | tr '\n' ' '
+}
+
+# First port >= SEED free of every *_PORT reservation (via DIRSRC) AND not currently host-bound.
+# The host-bind probe rejects any RUNNING stack's port regardless of which tool owns it; the
+# reservation pool additionally dodges STOPPED stacks' persisted ports.
+alloc_generic_port() { # SEED DIR DIRSRC -> port
+  local cand="$1" dir="$2" dirsrc="$3"
+  while :; do
+    cand="$(next_free_port "$cand" $(_all_port_values "$dir" "$dirsrc"))"
+    if _host_bound "$cand"; then cand=$(( cand + 1 )); continue; fi
+    break
+  done
+  printf '%s' "$cand"
+}
+
 # ---------- traefik ----------
 # One route's router+service labels (indent 6, single-quoted). The shared enable/network
 # lines are emitted once per service by the caller, not here. ROUTER is the Traefik router
