@@ -63,6 +63,12 @@ main stack's database, Redis, object storage, and network. `list` / `ports` insp
 worktree created externally (e.g. by an agent harness — see `hooks/` for a guard that
 enforces teardown-before-removal).
 
+Gitignored agent config never reaches a worktree through git, so `create` / `adopt`
+symlink it from the main checkout: `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/skills`,
+`.claude/agents`, `.claude/settings.local.json` — each only if main has it and the worktree
+doesn't. Links, not copies: edit a skill in main and every worktree has it. Override with
+`SWT_AGENT_CONFIG_PATHS` (space-separated; empty disables).
+
 Worktree subcommands are handled by the bundled `sail-worktree` backend — you never call
 it directly. `create`, `cleanup`, `prune`, `dev`, `teardown`, `ports` forward from any
 cwd; `up`, `down`, `adopt` forward when your cwd is a linked worktree. The verbatim

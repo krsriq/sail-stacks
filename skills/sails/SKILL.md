@@ -22,7 +22,8 @@ git, and `@`-mention worktree-scoped:
 1. `EnterWorktree` — creates and enters the worktree; the session is now rooted in it.
 2. `sails adopt` (run *in the worktree*) — wires the shared infra (DB, ports,
    `COMPOSE_FILE`, compose override, container up) onto it, and builds the frontend so
-   tests render Inertia pages.
+   tests render Inertia pages. It also symlinks gitignored agent config (`CLAUDE.md`,
+   `.claude/skills`, …) from the main checkout — never copy those in by hand.
 3. Do the work — you're already cwd'd there; edits, plans, tests all land in the worktree.
 4. `sails teardown` — stops the container + drops the DB. **Run BEFORE removing the
    worktree** (it reclaims root-owned files while the container is up).

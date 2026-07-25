@@ -501,7 +501,8 @@ create+enter the worktree (EnterWorktree), then 'adopt' here; 'teardown' + ExitW
 Env overrides: SWT_WORKTREE_DIR, SWT_APP_PORT_BASE (8200), SWT_VITE_PORT_BASE (5274),
   SWT_REVERB_PORT_BASE (8090), SWT_APP_SERVICE (laravel.test), SWT_COMPOSE_FILE,
   SWT_NETWORK, SWT_NETWORK_KEY (sail), SWT_TRAEFIK_NETWORK (proxy),
-  SWT_PROXY_NETWORK_KEY (proxy), SWT_TRAEFIK_ENTRYPOINT (web), SWT_DISABLE_TRAEFIK.
+  SWT_PROXY_NETWORK_KEY (proxy), SWT_TRAEFIK_ENTRYPOINT (web), SWT_DISABLE_TRAEFIK,
+  SWT_AGENT_CONFIG_PATHS (space-separated paths symlinked from main; empty disables).
 EOF
 }
 
@@ -517,6 +518,27 @@ warn_reverb_forward() { # WT
   echo "         won't work in worktrees (worktree pages would cross-subscribe to the main stack)." >&2
   echo "         Change that ports line to '\${FORWARD_REVERB_PORT:-8080}:8080' to match your" >&2
   echo "         FORWARD_DB_PORT/FORWARD_MAILPIT_PORT convention." >&2
+}
+
+# Agent config (CLAUDE.md, .claude/skills, ...) is typically gitignored, so a worktree never
+# receives it and agents working there run without the project's instructions and skills.
+# Symlinked rather than copied: these files aren't branch-specific, and a link keeps every
+# worktree current when the main checkout's copy changes.
+SWT_AGENT_CONFIG_DEFAULT='CLAUDE.md AGENTS.md .mcp.json .claude/skills .claude/agents .claude/settings.local.json'
+link_agent_config() { # WT MAINDIR
+  local wt="$1" maindir="$2" rel linked=()
+  for rel in ${SWT_AGENT_CONFIG_PATHS-$SWT_AGENT_CONFIG_DEFAULT}; do
+    # Keep links inside the worktree: a configured path escaping it would write through to disk
+    # the caller never named.
+    [[ "$rel" == /* || "$rel" == *..* ]] && continue
+    [[ -e "$maindir/$rel" ]] || continue
+    # Whatever the worktree already has (tracked by git, or hand-placed) outranks the link.
+    [[ -e "$wt/$rel" || -L "$wt/$rel" ]] && continue
+    mkdir -p "$(dirname "$wt/$rel")" 2>/dev/null || continue
+    ln -s "$maindir/$rel" "$wt/$rel" 2>/dev/null && linked+=("$rel")
+  done
+  [[ "${#linked[@]}" -gt 0 ]] && echo "==> linked agent config: ${linked[*]}"
+  return 0
 }
 
 # Wire per-worktree identity, env, data, and the compose override onto an existing worktree
@@ -561,6 +583,7 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
   [[ -f "$wt/vendor/autoload.php" ]] || \
     echo "warning: vendor/autoload.php missing after copy — run 'composer install' in $wt if the app won't boot" >&2
   mkdir -p "$wt"/storage/framework/{cache,sessions,views} "$wt"/storage/logs "$wt"/bootstrap/cache
+  link_agent_config "$wt" "$maindir"
 
   if [[ "$reuse_db" == 1 ]]; then
     # Re-wire (adopt --force) where the per-worktree DB still exists (e.g. teardown --keep-db):
@@ -615,10 +638,20 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
 # Boot the worktree's app container: start it, wait for readiness, migrate (when --fresh), and
 # build the Vite manifest so the test suite renders Inertia pages out of the box. Build output
 # is logged and only surfaced on failure (keeps startup quiet); a broken frontend won't fail.
+#
+# We render the override immediately before this, so the container must reflect current config.
+# A leftover container from a prior run can defeat a plain `up -d`: its config hash is unchanged,
+# so compose starts the existing record instead of recreating it — and that record may pin a
+# dead network id (main was recreated since; see _mount_stale for the bind-mount sibling). The
+# start fails with "network ... not found". `--force-recreate` rebuilds it against the live
+# override, so retry-on-failure heals both leftover signals here without a per-signal detector.
 start_worktree_app() { # WT BRANCH APPSVC FRESH NO_BUILD
   local wt="$1" branch="$2" appsvc="$3" fresh="$4" no_build="$5"
   echo "==> starting app container"
-  dc_wt "$wt" up -d --no-deps "$appsvc"
+  if ! dc_wt "$wt" up -d --no-deps "$appsvc"; then
+    echo "==> start failed — recreating (leftover container pinned a stale network/mount)"
+    dc_wt "$wt" up -d --no-deps --force-recreate "$appsvc"
+  fi
   _wait_app_ready "$wt" "$appsvc"
   [[ "$fresh" == 1 ]] && dc_wt "$wt" exec "$appsvc" php artisan migrate --force
 
@@ -941,6 +974,8 @@ _running() { # SLUG -> "running"|"stopped"
 # exec ("current working directory is outside of container mount namespace root").
 # `docker compose up -d` can't heal it — the config hash is unchanged — so callers must
 # --force-recreate. Reads mountinfo (no exec needed, works unprivileged). 0=stale.
+# (Sibling failure: a leftover container pinning a dead network id after main was recreated —
+# same "config hash unchanged, up can't heal" trap; start_worktree_app force-recreates on retry.)
 _mount_stale() { # SLUG -> 0 (stale) | 1 (clean / not running)
   local name="${1}-${SWT_APP_SERVICE:-laravel.test}-1" pid
   pid="$(docker inspect -f '{{.State.Pid}}' "$name" 2>/dev/null)" || return 1
