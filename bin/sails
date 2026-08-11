@@ -22,6 +22,8 @@ SAILS_DB_SPAN="${SAILS_DB_SPAN:-900}"
 SAILS_VITE_BASE="${SAILS_VITE_PORT_BASE:-5500}" # disjoint from SWT_VITE_PORT_BASE (5274)
 # Sibling worktree CLI — `list` nests its per-project output. Overridable; skipped if absent.
 SAILS_WORKTREE_BIN="${SAILS_WORKTREE_BIN:-$SAILS_ROOT_DIR/bin/sail-worktree}"
+# Bundled worktree guard, written as an absolute path into the project's settings.json.
+SAILS_GUARD_HOOK_SCRIPT="${SAILS_GUARD_HOOK_SCRIPT:-$SAILS_ROOT_DIR/hooks/sail-worktree-guard.sh}"
 
 # ---------- discovery + port allocation ----------
 
@@ -479,6 +481,97 @@ cmd_adopt() {
   local adb; adb="$(env_get "$dir/.env" FORWARD_DB_PORT)"
   [[ -n "$adb" ]] && echo "  MySQL:   127.0.0.1:$adb"
   echo "  Boot it: sails up $dir"
+  sails_warn_missing_guard_hook "$dir"
+}
+
+# ---------- Claude Code guard hooks ----------
+
+sails_guard_hook_command() { printf 'bash %s' "$SAILS_GUARD_HOOK_SCRIPT"; }
+
+sails_has_jq() { command -v jq >/dev/null 2>&1; }
+
+sails_guard_hook_settings_json() { # COMMAND -> a complete settings.json
+  cat <<EOF
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "ExitWorktree",
+        "hooks": [
+          { "type": "command", "command": "$1" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "EnterWorktree",
+        "hooks": [
+          { "type": "command", "command": "$1" }
+        ]
+      }
+    ]
+  }
+}
+EOF
+}
+
+# Merge both hook entries into existing settings JSON, leaving every other key alone.
+sails_merge_guard_hooks_json() { # JSON COMMAND -> merged JSON
+  printf '%s' "$1" | jq --arg cmd "$2" '
+    def wire(event; matcher):
+      .hooks = (.hooks // {})
+      | .hooks[event] = (.hooks[event] // [])
+      | if (.hooks[event] | any(.matcher == matcher and ((.hooks // []) | any(.command == $cmd))))
+        then .
+        elif (.hooks[event] | any(.matcher == matcher))
+        then .hooks[event] |= map(
+          if .matcher == matcher
+          then .hooks = ((.hooks // []) + [{type: "command", command: $cmd}])
+          else . end)
+        else .hooks[event] += [{matcher: matcher, hooks: [{type: "command", command: $cmd}]}]
+        end;
+    wire("PreToolUse"; "ExitWorktree") | wire("PostToolUse"; "EnterWorktree")
+  '
+}
+
+cmd_install_hooks() {
+  local dir=""
+  while [[ $# -gt 0 ]]; do case "$1" in
+    -*) echo "install-hooks: unknown flag $1" >&2; return 2;;
+    *) dir="$1";;
+  esac; shift; done
+  dir="$(cd "${dir:-.}" && pwd)" || return 1
+
+  local settings="$dir/.claude/settings.json" hook_command merged
+  hook_command="$(sails_guard_hook_command)"
+
+  [[ -f "$SAILS_GUARD_HOOK_SCRIPT" ]] \
+    || { echo "install-hooks: guard script not found at $SAILS_GUARD_HOOK_SCRIPT" >&2; return 1; }
+
+  if sails_guard_hook_installed "$dir"; then
+    echo "install-hooks: already installed in $settings"
+    return 0
+  fi
+
+  mkdir -p "$dir/.claude"
+
+  if [[ ! -f "$settings" ]]; then
+    sails_guard_hook_settings_json "$hook_command" > "$settings"
+    echo "install-hooks: wrote $settings (PreToolUse[ExitWorktree] + PostToolUse[EnterWorktree])"
+    return 0
+  fi
+
+  if ! sails_has_jq; then
+    echo "install-hooks: jq is not installed and $settings already exists — refusing to rewrite it blindly." >&2
+    echo "Install jq, or merge this into the file by hand:" >&2
+    sails_guard_hook_settings_json "$hook_command" >&2
+    return 1
+  fi
+
+  merged="$(sails_merge_guard_hooks_json "$(cat "$settings")" "$hook_command")" \
+    || { echo "install-hooks: $settings is not valid JSON — fix it, then re-run." >&2; return 1; }
+  printf '%s\n' "$merged" > "$settings"
+  echo "install-hooks: merged the guard hooks into $settings"
 }
 
 # ---------- lifecycle ----------
@@ -668,6 +761,8 @@ Usage:
   sails adopt [dir] [--force] [--db-port <n>]  # wire only (no boot); --force re-picks ports
   sails list                             # every project (+ nested sail-worktree list): slug, dir, running?, URLs, DB port
   sails release [dir]                    # down + un-wire (.env reverted, marker removed)
+  sails install-hooks [dir]              # wire the worktree guard into .claude/settings.json
+                                         # (blocks ExitWorktree while infra is still up)
   sails proxy up|down|status             # manage the shared Traefik proxy
   sails poweroff                         # stop ALL running sails projects + the proxy
   sails --help | --version
@@ -790,6 +885,7 @@ main() {
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sails %s\n' "$SAILS_VERSION"; return 0 ;;
     up|down|adopt|list|release|proxy|poweroff) "cmd_$sub" "$@" ;;
+    install-hooks) cmd_install_hooks "$@" ;;
     *)
       # Not a sails command -> forward the ORIGINAL argv to plain `sail`, which itself
       # falls through to docker compose — so `sails artisan|npm|ps|logs ...` Just Works.

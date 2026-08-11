@@ -32,7 +32,13 @@ git, and `@`-mention worktree-scoped:
 **INVARIANT — never call `ExitWorktree` (or remove the worktree any other way) while
 `compose.sail-worktree.yaml` exists in it.** That file means live infra: skipping `teardown`
 strands a running container and a database. If that already happened, recover with
-`sails prune` (dry-run; `--force` to remove).
+`sails cleanup <branch> --force` (works after the directory is gone — it recomputes the
+container and DB names from the branch), or `sails prune` to sweep every orphan at once
+(dry-run; `--force` to remove).
+
+If `teardown` can't reach MySQL it keeps the worktree wired and exits non-zero, so
+`ExitWorktree` stays blocked. Escape with `sails teardown --force-unwire` (leaves the
+databases; `sails prune` sweeps them once the worktree itself is removed).
 
 ## Running commands
 

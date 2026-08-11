@@ -39,7 +39,13 @@ the box.
 ## If something fails
 
 - "main app not running" / "MySQL unreachable": run `sail up -d` (or `sails up`) in the
-  main checkout, retry.
+  main checkout, retry. A `teardown` that hit this kept the worktree wired and exited
+  non-zero — retry it once MySQL is back, or `sails teardown --force-unwire` to unblock
+  `ExitWorktree` anyway (the databases stay behind; `sails prune` sweeps them once the
+  worktree itself is removed).
+- The worktree directory is gone but its infra isn't: `sails cleanup <branch> --force` still
+  works — it recomputes the container and DB names from the branch. It refuses if the path
+  that branch would have used now belongs to another worktree; use `sails prune` then.
 - Mid-flow failure: `create` prints a `cleanup <branch> --force` recovery command; `adopt`
   prints `teardown`. Run the one it printed, then retry. Do not fall back to hand-rolled
   `git worktree` + a second full stack.

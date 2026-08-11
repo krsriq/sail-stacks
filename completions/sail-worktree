@@ -2,10 +2,16 @@
 # Auto-loaded by bash-completion's dynamic loader (filename must equal the command).
 _sail_worktree() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  # Only complete the branch positional; leave flags/other subcommands to default.
+  if [[ "$cur" == -* ]]; then
+    case "${COMP_WORDS[1]}" in
+      teardown) COMPREPLY=( $(compgen -W "--keep-db --force-unwire" -- "$cur") ) ;;
+      cleanup)  COMPREPLY=( $(compgen -W "--force --keep-db --delete-branch" -- "$cur") ) ;;
+    esac
+    return
+  fi
+  # Otherwise only the branch positional; other subcommands fall back to the default.
   case "${COMP_WORDS[1]}" in
     up|down|dev|cleanup|teardown)
-      [[ "$cur" == -* ]] && return
       COMPREPLY=( $(compgen -W "$(git worktree list --porcelain 2>/dev/null \
         | awk '/^branch /{sub("refs/heads/","",$2); print $2}')" -- "$cur") ) ;;
   esac

@@ -38,6 +38,16 @@ swt_db_name() { # MAINDB SLUG BRANCH
   printf '%s_%s' "$maindb" "$(swt_fit_slug "$slug" "$max" "$branch")"
 }
 
+# `_prune_db_where` protects `<testbase>_test_%` (ParaTest children), so a `test*` slug must
+# never land in that namespace.
+swt_test_db_name() { # TEST_BASE SLUG BRANCH
+  local test_base="$1" slug="$2" branch="$3" max
+  [[ "$slug" == test || "$slug" == test_* ]] && slug="wt_$slug"
+  max=$(( 64 - ${#test_base} - 1 ))
+  (( max > 40 )) && max=40
+  printf '%s_%s' "$test_base" "$(swt_fit_slug "$slug" "$max" "$branch")"
+}
+
 swt_url_host() { # URL -> bare host (no scheme, :port, or path)
   local u="$1"
   u="${u#*://}"     # strip scheme://
@@ -281,4 +291,19 @@ parse_routes() { # SPEC -> "SUB SERVICE PORT" lines
     fi
     printf '%s %s %s\n' "$sub" "$svc" "$port"
   done
+}
+
+# ---------- Claude Code guard hook ----------
+
+# Marker-style check (no jq): the guard's filename can only appear as a wired command.
+sails_guard_hook_installed() { # DIR
+  local settings="$1/.claude/settings.json"
+  [[ -f "$settings" ]] || return 1
+  grep -qF 'sail-worktree-guard.sh' "$settings"
+}
+
+sails_warn_missing_guard_hook() { # DIR
+  sails_guard_hook_installed "$1" && return 0
+  echo "note: the worktree guard hook isn't in .claude/settings.json — run 'sails install-hooks' to enforce teardown-before-exit." >&2
+  return 0
 }

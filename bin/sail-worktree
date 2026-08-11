@@ -152,6 +152,20 @@ emit_app_test_env() {
   printf "    environment:\n      TEST_DB_DATABASE: '%s'\n" "$SWT_APP_TEST_DB"
 }
 
+# Forensic breadcrumbs: the worktree's database names, readable from `docker ps -a` long after
+# the worktree directory is gone.
+emit_app_db_label_lines() {
+  [[ -n "${SWT_APP_DB:-}" ]] && printf "      - 'sail-worktree.db_database=%s'\n" "$SWT_APP_DB"
+  [[ -n "${SWT_APP_TEST_DB:-}" ]] && printf "      - 'sail-worktree.test_db_database=%s'\n" "$SWT_APP_TEST_DB"
+  return 0
+}
+
+emit_app_db_labels() {
+  local lines; lines="$(emit_app_db_label_lines)"
+  [[ -n "$lines" ]] || return 0
+  printf '    labels:\n%s\n' "$lines"
+}
+
 render_override() { # NETKEY NET APPSVC INFRA...
   local netkey="$1" net="$2" appsvc="$3"; shift 3
   printf 'networks:\n  %s:\n    external: true\n    name: %s\n' "$netkey" "$net"
@@ -161,6 +175,7 @@ render_override() { # NETKEY NET APPSVC INFRA...
   # The app still reaches main's infra over the shared external network by hostname.
   printf '  %s:\n    depends_on: !reset null\n' "$appsvc"
   emit_app_test_env
+  emit_app_db_labels
   emit_disabled_infra "$@"
 }
 
@@ -184,6 +199,7 @@ render_traefik_override() { # NETKEY NET APPSVC PROXYKEY PROXYNET APPHOST REVERB
   printf "      - 'traefik.docker.network=%s'\n" "$proxynet"
   traefik_labels "$rb" "$apphost" 80
   traefik_labels "${rb}-reverb" "$reverbhost" "$reverbbind"
+  emit_app_db_label_lines
   emit_disabled_infra "$@"
 }
 
@@ -369,7 +385,12 @@ resolve_wt_branch() { # CMD [BRANCH] -> "PATH\tBRANCH"
   local cmd="$1" branch="${2:-}" maindir wt
   maindir="$(main_checkout_dir)" || { echo "$cmd: could not determine main checkout (run inside a Sail project)" >&2; return 1; }
   if [[ -n "$branch" ]]; then
-    wt="$(find_worktree_for_branch "$branch")" || { echo "$cmd: no worktree for branch $branch" >&2; return 1; }
+    wt="$(find_worktree_for_branch "$branch")" || {
+      echo "$cmd: no worktree for branch $branch" >&2
+      echo "  If its directory was deleted, its container and databases can still be removed:" >&2
+      echo "    sail-worktree cleanup $branch --force   (or 'sail-worktree prune' for every orphan)" >&2
+      return 1
+    }
   else
     wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "$cmd: not inside a git worktree (pass a <branch>)" >&2; return 1; }
     branch="$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
@@ -432,7 +453,7 @@ db_exec_sql() { # SQL
   # </dev/null: the query is passed via -e, so this exec never needs stdin — and WITHOUT the
   # redirect `docker compose exec -T` would read from whatever stdin it inherits, swallowing the
   # remaining lines when db_exec_sql/db_drop run inside a `while read … done < <(…)` loop (see
-  # db_drop_test_children and prune's drop loop, which would otherwise process only the 1st row).
+  # prune's drop loop, which would otherwise process only the 1st row).
   dc_main exec -T -e MYSQL_PWD="$(_db_root_pw)" "$svc" mysql -N -uroot -e "$1" </dev/null
 }
 
@@ -459,12 +480,19 @@ db_ensure() { # NAME
 
 # Drop a test DB's Laravel `--parallel` children — ParaTest names them <base>_test_<token>
 # (e.g. testing_wt_test_1..N). Called on teardown so a worktree's per-token DBs don't leak.
-# Best-effort; the LIKE anchors on the worktree's OWN base, so a sibling/main base is never hit.
+# The LIKE anchors on the worktree's OWN base, so a sibling/main base is never hit. An
+# unreachable MySQL must not read as "no children" — it warns and records a drop failure.
 db_drop_test_children() { # BASE
-  local child
+  local child children
+  if ! children="$(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE '$1\\_test\\_%';" 2>/dev/null)"; then
+    SWT_DROP_FAILED=1
+    echo "warning: could not list the parallel test DBs of $1 (MySQL unreachable?)" >&2
+    return 1
+  fi
   while IFS= read -r child; do
-    [[ -n "$child" ]] && db_drop "$child"
-  done < <(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE '$1\\_test\\_%';" 2>/dev/null || true)
+    [[ -z "$child" ]] && continue
+    db_drop "$child" || { SWT_DROP_FAILED=1; echo "warning: could not drop DB $child (MySQL unreachable?)" >&2; }
+  done <<< "$children"
 }
 
 db_clone() { # SRC DST
@@ -485,7 +513,8 @@ Usage:
   sail-worktree create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]
   sail-worktree adopt [--fresh] [--no-up] [--no-build] [--force]   # wire Sail infra onto the CURRENT worktree (--force re-wires + reuses the DB; --force --fresh drops it and migrates empty)
   sail-worktree cleanup <branch> [--force] [--keep-db] [--delete-branch]
-  sail-worktree teardown [<branch>] [--keep-db]          # tear down infra; leave the git worktree
+  sail-worktree teardown [<branch>] [--keep-db] [--force-unwire]   # tear down infra; leave the git worktree
+                                  # --force-unwire: drop the 'wired' marker even when the DB drops failed (MySQL down), so ExitWorktree is never blocked
   sail-worktree list
   sail-worktree ports
   sail-worktree prune [--force]   # sweep orphaned containers/DBs left by skipped teardowns (dry-run without --force)
@@ -600,9 +629,10 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
   # name flows to the app container via emit_app_test_env, which reads this dynamically-scoped local
   # during the render calls below (bash locals are visible to callees). Skipped for projects with
   # no mysql test DB (main_test_db returns 1). Persisted to .env so teardown/prune/list can find it.
+  local SWT_APP_DB="$newdb"
   local SWT_APP_TEST_DB="" test_base
   if test_base="$(main_test_db "$maindir")"; then
-    SWT_APP_TEST_DB="${test_base}_${slug}"
+    SWT_APP_TEST_DB="$(swt_test_db_name "$test_base" "$slug" "$branch")"
     echo "==> ensuring test database $SWT_APP_TEST_DB"
     db_ensure "$SWT_APP_TEST_DB"
     env_set "$wt/.env" SWT_TEST_DB_DATABASE "$SWT_APP_TEST_DB"
@@ -720,6 +750,7 @@ cmd_create() {
     [[ "$no_build" == 0 ]] && grep -q '"build"[[:space:]]*:' "$wt/package.json" 2>/dev/null \
       && echo "  (cd $wt && ./vendor/bin/sail npm run build)   # for render/browser tests"
     echo "Then work from the worktree: cd $wt (not the main checkout)."
+    sails_warn_missing_guard_hook "$maindir"
     return 0
   fi
 
@@ -732,6 +763,7 @@ cmd_create() {
   echo "  ./vendor/bin/sail <artisan|npm|test|...> here, NOT in the main checkout. (cd back to the"
   echo "  main checkout before 'sail-worktree cleanup $branch'.)"
   echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
+  sails_warn_missing_guard_hook "$maindir"
 }
 
 # Wire Sail infra onto the worktree you're standing in — for the harness flow where the
@@ -798,6 +830,7 @@ cmd_adopt() {
     trap - ERR
     echo "Worktree wired (not started). Boot it with: sail-worktree up $branch"
     [[ "$fresh" == 1 ]] && echo "  (then ./vendor/bin/sail artisan migrate)"
+    sails_warn_missing_guard_hook "$maindir"
     return 0
   fi
 
@@ -808,6 +841,7 @@ cmd_adopt() {
   echo "You're already in the worktree — run ./vendor/bin/sail <artisan|npm|test|...> here."
   echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
   echo "Done?  Run 'sail-worktree teardown' here, then remove the worktree (ExitWorktree)."
+  sails_warn_missing_guard_hook "$maindir"
 }
 
 _wait_app_ready() { # WT_DIR APPSVC
@@ -846,9 +880,14 @@ _wait_app_ready() { # WT_DIR APPSVC
 # Stop the worktree's app container and drop its per-worktree DB, reclaiming any root-owned
 # files first so the directory can later be deleted. Does NOT touch the git worktree. Shared
 # by `cleanup` (which then removes the worktree) and `teardown` (which leaves removal to the
-# harness). KEEP_DB=1 preserves the database.
+# harness). KEEP_DB=1 preserves the database. Sets SWT_DROP_FAILED=1 when a database could not
+# be dropped (only reachable when MySQL is down — DROP DATABASE IF EXISTS no-ops otherwise), so
+# callers can keep the wired marker instead of declaring an incomplete teardown finished, and
+# SWT_TARGET_DBS to the database names it went after, so callers can name them in their report.
 _teardown_infra() { # WT BRANCH KEEP_DB
   local wt="$1" branch="$2" keep_db="$3" slug appsvc
+  SWT_DROP_FAILED=0
+  SWT_TARGET_DBS=""
   appsvc="${SWT_APP_SERVICE:-laravel.test}"
   slug="$(env_get "$wt/.env" COMPOSE_PROJECT_NAME || true)"; [[ -z "$slug" ]] && slug="$(swt_slugify "$branch")"
   if [[ -f "$wt/compose.sail-worktree.yaml" ]]; then
@@ -859,24 +898,39 @@ _teardown_infra() { # WT BRANCH KEEP_DB
   else docker rm -f "${slug}-${appsvc}-1" >/dev/null 2>&1 || true; fi
 
   if [[ "$keep_db" == 0 ]]; then
-    local newdb maindb testdb maintestdb
-    newdb="$(env_get "$wt/.env" DB_DATABASE || true)"
+    local newdb maindb testdb legacy_testdb="" maintestdb candidate_testdb
     maindb="$(env_get "$(_main_env)" DB_DATABASE || true)"
+    maintestdb="$(main_test_db "$(main_checkout_dir)" 2>/dev/null || true)"
+    newdb="$(env_get "$wt/.env" DB_DATABASE || true)"
+    testdb="$(env_get "$wt/.env" SWT_TEST_DB_DATABASE || true)"
+    # Worktree directory gone (a skipped teardown): both names are pure functions of the branch
+    # and main's env, so recompute them.
+    if [[ ! -f "$wt/.env" ]]; then
+      [[ -n "$maindb" ]] && newdb="$(swt_db_name "$maindb" "$slug" "$branch")"
+      if [[ -n "$maintestdb" ]]; then
+        testdb="$(swt_test_db_name "$maintestdb" "$slug" "$branch")"
+        legacy_testdb="${maintestdb}_${slug}"   # pre-fitting worktrees used the unfitted name
+        [[ "$legacy_testdb" == "$testdb" ]] && legacy_testdb=""
+      fi
+    fi
     if [[ -n "$newdb" && "$newdb" == "$maindb" ]]; then
       echo "  worktree DB_DATABASE ($newdb) matches the main database — refusing to drop it (interrupted create?)." >&2
     elif [[ -n "$newdb" ]]; then
-      db_drop "$newdb" || echo "warning: could not drop DB $newdb (MySQL unreachable?)" >&2
+      SWT_TARGET_DBS="$newdb"
+      db_drop "$newdb" || { SWT_DROP_FAILED=1; echo "warning: could not drop DB $newdb (MySQL unreachable?)" >&2; }
     fi
     # Per-worktree TEST DB (wire_worktree_env persisted its name). Same guard as the runtime DB:
     # never drop the shared/main test DB, only this worktree's own.
-    testdb="$(env_get "$wt/.env" SWT_TEST_DB_DATABASE || true)"
-    maintestdb="$(main_test_db "$(main_checkout_dir)" 2>/dev/null || true)"
-    if [[ -n "$testdb" && "$testdb" == "$maintestdb" ]]; then
-      echo "  worktree test DB ($testdb) matches the main test database — refusing to drop it." >&2
-    elif [[ -n "$testdb" ]]; then
-      db_drop "$testdb" || echo "warning: could not drop test DB $testdb (MySQL unreachable?)" >&2
-      db_drop_test_children "$testdb"   # Laravel --parallel per-token DBs (<testdb>_test_<n>)
-    fi
+    for candidate_testdb in "$testdb" "$legacy_testdb"; do
+      [[ -n "$candidate_testdb" ]] || continue
+      if [[ "$candidate_testdb" == "$maintestdb" ]]; then
+        echo "  worktree test DB ($candidate_testdb) matches the main test database — refusing to drop it." >&2
+        continue
+      fi
+      SWT_TARGET_DBS="${SWT_TARGET_DBS:+$SWT_TARGET_DBS, }$candidate_testdb"
+      db_drop "$candidate_testdb" || { SWT_DROP_FAILED=1; echo "warning: could not drop test DB $candidate_testdb (MySQL unreachable?)" >&2; }
+      db_drop_test_children "$candidate_testdb" || true   # Laravel --parallel per-token DBs (<testdb>_test_<n>)
+    done
   fi
 }
 
@@ -888,10 +942,24 @@ cmd_cleanup() {
     *) branch="$1";; esac; shift; done
   [[ -z "$branch" ]] && { echo "cleanup requires a <branch> argument" >&2; return 2; }
 
-  local wt; wt="$(find_worktree_for_branch "$branch")" || { echo "cleanup: no worktree for branch $branch" >&2; return 1; }
+  # An unregistered branch is the skipped-teardown case: derive where the worktree WAS, so
+  # _teardown_infra can still recompute and drop its container and databases.
+  local wt fallback=0
+  wt="$(find_worktree_for_branch "$branch")" || {
+    fallback=1
+    wt="$(worktree_dir "$(swt_slugify "$branch")")"
+    # Slugs are many-to-one (feat/x, feat-x and Feat_X all slug to feat_x), so the derived
+    # path can be a live sibling worktree.
+    if _dir_is_live_worktree "$wt" || _path_is_registered_worktree "$wt"; then
+      echo "cleanup: no worktree is registered for branch $branch, and the path it would have used" >&2
+      echo "  ($wt) belongs to another branch — refusing to tear that one down." >&2
+      echo "  Sweep orphaned infra instead:  sail-worktree prune" >&2
+      return 1
+    fi
+  }
 
   # Only uncommitted changes block (branch is kept by default).
-  if [[ "$force" == 0 ]] && [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
+  if [[ "$force" == 0 && -d "$wt" ]] && [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
     echo "cleanup: $wt has uncommitted changes. Commit them or pass --force." >&2
     git -C "$wt" status --short >&2
     return 1
@@ -915,6 +983,17 @@ cmd_cleanup() {
     elif rm -rf "$wt" 2>/dev/null; then removed=1; git -C "$maindir" worktree prune 2>/dev/null || true; fi
   fi
 
+  # Directory was already gone before we started: the infra teardown above was the whole job.
+  if [[ "$removed" == 0 && ! -d "$wt" ]]; then
+    git -C "$maindir" worktree prune 2>/dev/null || true
+    removed=1
+  fi
+
+  if [[ "$del_branch" == 1 && "$fallback" == 1 ]]; then
+    echo "cleanup: no worktree was registered for $branch — not touching the branch; use 'git branch -D $branch' yourself." >&2
+    del_branch=0
+  fi
+
   if [[ "$del_branch" == 1 ]]; then
     if [[ "$force" == 1 ]]; then
       git -C "$maindir" branch -D "$branch" || echo "warning: could not delete branch $branch" >&2
@@ -925,9 +1004,24 @@ cmd_cleanup() {
 
   # Report honestly: only claim success if the directory is actually gone.
   if [[ "$removed" == 1 && ! -d "$wt" ]]; then
-    echo "cleaned up $branch"
+    if [[ "${SWT_DROP_FAILED:-0}" == 1 ]]; then
+      echo "cleanup: removed the worktree for $branch, but its databases could not be dropped (MySQL unreachable?)." >&2
+      echo "  Sweep them once MySQL is back:  sail-worktree prune --force" >&2
+      return 1
+    fi
+    if [[ "$fallback" == 1 ]]; then
+      echo "no worktree registered for $branch — removed any leftover container and databases${SWT_TARGET_DBS:+ (recomputed names: $SWT_TARGET_DBS)}"
+    else
+      echo "cleaned up $branch"
+    fi
   else
-    echo "cleanup: removed the container and database for $branch, but could NOT delete $wt" >&2
+    if [[ "${SWT_DROP_FAILED:-0}" == 1 ]]; then
+      echo "cleanup: removed the container for $branch, but its databases could not be dropped" >&2
+      echo "  (MySQL unreachable?) and $wt could NOT be deleted." >&2
+      echo "  Sweep the databases once MySQL is back:  sail-worktree prune --force" >&2
+    else
+      echo "cleanup: removed the container and database for $branch, but could NOT delete $wt" >&2
+    fi
     echo "  Its files are owned by another user (likely root from a raw 'docker compose exec')." >&2
     echo "  Finish manually:" >&2
     echo "    docker run --rm -v \"$(dirname "$wt"):/p\" busybox rm -rf \"/p/$(basename "$wt")\" && git -C \"$maindir\" worktree prune" >&2
@@ -940,18 +1034,31 @@ cmd_cleanup() {
 # Run from inside the worktree, or pass a <branch>. Must run BEFORE ExitWorktree so root-owned
 # files are reclaimed while the container is still up (otherwise removal can be blocked).
 cmd_teardown() {
-  local branch="" keep_db=0
+  local branch="" keep_db=0 force_unwire=0
   while [[ $# -gt 0 ]]; do case "$1" in
     --keep-db) keep_db=1;;
+    --force-unwire) force_unwire=1;;
     -*) echo "teardown: unknown flag $1" >&2; return 2;;
     *) branch="$1";; esac; shift; done
 
   local wt; IFS=$'\t' read -r wt branch < <(resolve_wt_branch teardown "$branch") || return 1
 
   _teardown_infra "$wt" "$branch" "$keep_db"
+  if [[ "${SWT_DROP_FAILED:-0}" == 1 && "$force_unwire" == 0 ]]; then
+    echo "teardown: the database drops failed, so the infra is NOT fully torn down." >&2
+    echo "  compose.sail-worktree.yaml is kept — this worktree still counts as wired." >&2
+    echo "  Retry once MySQL is back:  sail-worktree teardown $branch" >&2
+    echo "  Or unwire regardless (leaves the databases for 'sail-worktree prune'):" >&2
+    echo "    sail-worktree teardown $branch --force-unwire" >&2
+    return 1
+  fi
   # Remove the override marker: "compose.sail-worktree.yaml present" now reliably means
   # "infra wired" — hooks and prune key on it. Re-wire later with 'adopt --force'.
   rm -f "$wt/compose.sail-worktree.yaml"
+  if [[ "${SWT_DROP_FAILED:-0}" == 1 ]]; then
+    echo "warning: unwired with --force-unwire despite failed database drops — 'sail-worktree prune'" >&2
+    echo "  sweeps them once this worktree itself is removed (until then they still count as in use)." >&2
+  fi
   echo "torn down Sail infra for ${branch:-$wt} (container$([[ "$keep_db" == 0 ]] && echo " + database"))."
   echo "  The git worktree is left in place — remove it with the harness (ExitWorktree),"
   echo "  or 'sail-worktree cleanup $branch' if it was made by 'create'."
@@ -992,6 +1099,10 @@ _dir_is_live_worktree() { # DIR
   [[ -d "$1" ]] || return 1
   local top; top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 1
   [[ "$top" == "$(cd "$1" && pwd -P)" ]]
+}
+
+_path_is_registered_worktree() { # DIR
+  [[ -n "$(list_worktree_paths | grep -xF -- "$1" || true)" ]]
 }
 
 _docker_wt_ps() { # all containers (incl. stopped) with the labels swt_wt_containers keys on

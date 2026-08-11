@@ -82,7 +82,7 @@ mode, Reverb caveat, failure recovery).
 
 ```
 Projects            up [dir] [-d]  ·  down  ·  adopt [--force]  ·  release  ·  list
-                    proxy up|down|status  ·  poweroff
+                    proxy up|down|status  ·  poweroff  ·  install-hooks [dir]
 Worktrees           create <branch> [--fresh]  ·  cleanup <branch>  ·  adopt / teardown
                     up|down [<branch>]  ·  dev [<branch>]  ·  list  ·  ports  ·  prune [--force]
 Namespace           sails worktree <cmd> …   (alias: sails wt)

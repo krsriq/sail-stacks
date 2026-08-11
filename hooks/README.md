@@ -15,8 +15,19 @@ relying on the agent remembering the SKILL.md instructions — the two failure m
 
 ## Install (per consuming Laravel project)
 
-Merge into the project's `.claude/settings.json` (or `~/.claude/settings.json` for all
-projects), adjusting the path to this repo:
+```
+sails install-hooks [dir]
+```
+
+Idempotent: it creates `.claude/settings.json` if absent and merges both hook entries into an
+existing one (jq required for the merge), leaving every other key — and `settings.local.json` —
+alone. `sails adopt` and the worktree's `create`/`adopt` warn when the hook is missing.
+
+### Manual fallback
+
+Only needed when the project already has a `.claude/settings.json` and jq is not installed
+(without the file, the command writes it either way). Merge this in yourself — or into
+`~/.claude/settings.json` for all projects — adjusting the path to this repo:
 
 ```json
 {

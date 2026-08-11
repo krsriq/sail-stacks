@@ -36,6 +36,8 @@ case "$event:$tool" in
       echo "BLOCKED: this worktree's Sail infra is still wired (compose.sail-worktree.yaml present)." >&2
       echo "Run 'sail-worktree teardown' here FIRST — it stops the container, drops the worktree DB," >&2
       echo "and reclaims root-owned files while the container is still up. Then retry ExitWorktree." >&2
+      echo "If teardown cannot finish (MySQL unreachable), escape with 'sail-worktree teardown --force-unwire'" >&2
+      echo "— or set SWT_GUARD_DISABLE=1 to skip this guard entirely." >&2
       exit 2
     fi
     ;;
