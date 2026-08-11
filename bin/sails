@@ -535,25 +535,49 @@ sails_merge_guard_hooks_json() { # JSON COMMAND -> merged JSON
 }
 
 cmd_install_hooks() {
-  local dir=""
+  local dir="" user_level=0 force=0
   while [[ $# -gt 0 ]]; do case "$1" in
+    --user) user_level=1;;
+    --force) force=1;;
     -*) echo "install-hooks: unknown flag $1" >&2; return 2;;
     *) dir="$1";;
   esac; shift; done
-  dir="$(cd "${dir:-.}" && pwd)" || return 1
 
-  local settings="$dir/.claude/settings.json" hook_command merged
+  local settings user_settings hook_command merged
   hook_command="$(sails_guard_hook_command)"
 
   [[ -f "$SAILS_GUARD_HOOK_SCRIPT" ]] \
     || { echo "install-hooks: guard script not found at $SAILS_GUARD_HOOK_SCRIPT" >&2; return 1; }
 
-  if sails_guard_hook_installed "$dir"; then
+  if [[ "$user_level" == 1 ]]; then
+    settings="$(sails_user_settings_path)" \
+      || { echo "install-hooks: --user needs HOME to be set" >&2; return 2; }
+    if [[ -n "$dir" ]]; then
+      echo "install-hooks: --user always writes $settings — drop the directory argument." >&2
+      return 2
+    fi
+    if [[ "$force" == 1 ]]; then
+      echo "install-hooks: --force only applies to a project install — drop it." >&2
+      return 2
+    fi
+  else
+    dir="$(cd "${dir:-.}" && pwd)" || return 1
+    settings="$dir/.claude/settings.json"
+  fi
+
+  if sails_settings_has_guard_hook "$settings"; then
     echo "install-hooks: already installed in $settings"
     return 0
   fi
 
-  mkdir -p "$dir/.claude"
+  if [[ "$user_level" == 0 && "$force" == 0 ]] \
+    && user_settings="$(sails_user_settings_path)" \
+    && sails_settings_has_guard_hook "$user_settings"; then
+    echo "install-hooks: already covered by $user_settings (user-level install) — nothing written; pass --force to write the project file anyway"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$settings")"
 
   if [[ ! -f "$settings" ]]; then
     sails_guard_hook_settings_json "$hook_command" > "$settings"
@@ -761,8 +785,11 @@ Usage:
   sails adopt [dir] [--force] [--db-port <n>]  # wire only (no boot); --force re-picks ports
   sails list                             # every project (+ nested sail-worktree list): slug, dir, running?, URLs, DB port
   sails release [dir]                    # down + un-wire (.env reverted, marker removed)
-  sails install-hooks [dir]              # wire the worktree guard into .claude/settings.json
-                                         # (blocks ExitWorktree while infra is still up)
+  sails install-hooks [dir] [--force]    # wire the worktree guard into .claude/settings.json
+                                         # (blocks ExitWorktree while infra is still up);
+                                         # --force writes it even when a user-level install covers it
+  sails install-hooks --user             # same, once, into ~/.claude/settings.json for every
+                                         # project (no [dir]; the guard is inert elsewhere)
   sails proxy up|down|status             # manage the shared Traefik proxy
   sails poweroff                         # stop ALL running sails projects + the proxy
   sails --help | --version

@@ -295,15 +295,31 @@ parse_routes() { # SPEC -> "SUB SERVICE PORT" lines
 
 # ---------- Claude Code guard hook ----------
 
+sails_user_settings_path() { # -> PATH, status 1 when HOME is unset
+  [[ -n "${HOME:-}" ]] || return 1
+  printf '%s/.claude/settings.json' "$HOME"
+}
+
 # Marker-style check (no jq): the guard's filename can only appear as a wired command.
+# An entry pointing at a deleted checkout is stale, not installed.
+sails_settings_has_guard_hook() { # FILE
+  [[ -f "$1" ]] || return 1
+  grep -qF 'sail-worktree-guard.sh' "$1" || return 1
+  local script
+  script="$(grep -o '/[^"[:space:]]*sail-worktree-guard\.sh' "$1" | head -n1 || true)"
+  [[ -n "$script" ]] || return 0
+  [[ -f "$script" ]]
+}
+
 sails_guard_hook_installed() { # DIR
-  local settings="$1/.claude/settings.json"
-  [[ -f "$settings" ]] || return 1
-  grep -qF 'sail-worktree-guard.sh' "$settings"
+  sails_settings_has_guard_hook "$1/.claude/settings.json" && return 0
+  local user_settings
+  user_settings="$(sails_user_settings_path)" || return 1
+  sails_settings_has_guard_hook "$user_settings"
 }
 
 sails_warn_missing_guard_hook() { # DIR
   sails_guard_hook_installed "$1" && return 0
-  echo "note: the worktree guard hook isn't in .claude/settings.json — run 'sails install-hooks' to enforce teardown-before-exit." >&2
+  echo "note: the worktree guard hook isn't installed (checked .claude/settings.json and ~/.claude/settings.json) — run 'sails install-hooks --user' once, or 'sails install-hooks' per project." >&2
   return 0
 }

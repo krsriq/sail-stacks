@@ -15,10 +15,14 @@ Details for cases off the happy path (see `SKILL.md`). Flags are also in `sails 
   (surgically — user edits kept), marker removed. Plain `sail up` works again afterwards.
 - `sails proxy up|down|status` — manage the shared Traefik proxy directly.
 - `sails poweroff` — stop ALL running sails projects + the proxy.
-- `sails install-hooks [dir]` — wire the worktree guard (`PreToolUse[ExitWorktree]` +
+- `sails install-hooks [dir] [--force]` — wire the worktree guard (`PreToolUse[ExitWorktree]` +
   `PostToolUse[EnterWorktree]`) into the project's `.claude/settings.json`. Idempotent;
   creates the file if absent, merges into an existing one (needs jq). `adopt` / `create`
-  warn when it's missing.
+  warn when neither file has it.
+- `sails install-hooks --user` — same, once, into `~/.claude/settings.json` for every project
+  (rejects `[dir]` and `--force`). The guard is inert outside wired worktrees and non-Sail
+  projects, so global is safe; a project-level install then reports it's already covered and
+  writes nothing — `--force` writes the project file regardless.
 - `sails teardown [--force-unwire]` — failed DB drops (MySQL down) keep the worktree wired and
   exit non-zero; `--force-unwire` unwires anyway so `ExitWorktree` isn't blocked, leaving the
   databases for `sails prune` (which sees them as orphans only once the worktree is removed).

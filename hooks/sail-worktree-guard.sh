@@ -6,7 +6,8 @@
 #   PreToolUse[ExitWorktree]  — BLOCK leaving a worktree whose Sail infra is still
 #                               wired (compose.sail-worktree.yaml present), telling
 #                               the agent to run `sail-worktree teardown` first.
-#   PostToolUse[EnterWorktree] — feed the agent a reminder to run `sail-worktree adopt`.
+#   PostToolUse[EnterWorktree] — in a Sail project, feed the agent a reminder to run
+#                               `sail-worktree adopt`.
 #
 # Escape hatch: SWT_GUARD_DISABLE=1 skips all checks.
 set -euo pipefail
@@ -23,6 +24,19 @@ json_get() { # KEY
   else
     printf '%s' "$input" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
   fi
+}
+
+# Cheap, dependency-free Sail check: a fresh worktree has no vendor/, so go by the
+# app skeleton plus a base compose file that mentions Sail.
+is_sail_project() { # DIR
+  local dir="$1" candidate
+  [[ -n "$dir" && -f "$dir/artisan" ]] || return 1
+  for candidate in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+    if [[ -f "$dir/$candidate" ]] && grep -qE 'laravel\.test|sail' "$dir/$candidate"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 event="$(json_get hook_event_name)"
@@ -42,6 +56,7 @@ case "$event:$tool" in
     fi
     ;;
   PostToolUse:EnterWorktree)
+    is_sail_project "$cwd" || exit 0
     printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}\n' \
       "This project uses sail-worktree. Before running the app, artisan, or tests in this worktree, run 'sail-worktree adopt' here (invoke the sail-worktree skill if available). When the work is finished, run 'sail-worktree teardown' BEFORE ExitWorktree."
     ;;

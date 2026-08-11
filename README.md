@@ -15,6 +15,9 @@ ln -s "$PWD/bin/sails" ~/.local/bin/sails
 
 # Claude Code skill (optional; covers projects and worktrees)
 ln -s "$PWD/skills/sails" ~/.claude/skills/
+
+# Claude Code worktree guard, once for every project (optional)
+sails install-hooks --user
 ```
 
 Run `sails` via the symlink (it resolves its bundled `lib/` and `proxy/` through it), and
@@ -82,7 +85,7 @@ mode, Reverb caveat, failure recovery).
 
 ```
 Projects            up [dir] [-d]  ·  down  ·  adopt [--force]  ·  release  ·  list
-                    proxy up|down|status  ·  poweroff  ·  install-hooks [dir]
+                    proxy up|down|status  ·  poweroff  ·  install-hooks [dir]|--user
 Worktrees           create <branch> [--fresh]  ·  cleanup <branch>  ·  adopt / teardown
                     up|down [<branch>]  ·  dev [<branch>]  ·  list  ·  ports  ·  prune [--force]
 Namespace           sails worktree <cmd> …   (alias: sails wt)
