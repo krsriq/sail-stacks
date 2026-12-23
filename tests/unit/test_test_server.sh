@@ -94,10 +94,10 @@ printf 'APP_ENV=testing\n' > "$tsv/theirs"
 assert_status 1 env_testing_is_ours "$tsv/theirs"
 assert_status 1 env_testing_is_ours "$tsv/missing"
 
-# --- git_exclude_env_testing: repo-local, idempotent -------------------------
+# --- git_exclude: repo-local, idempotent -------------------------------------
 if git init -q "$tsv/repo" 2>/dev/null; then
-  git_exclude_env_testing "$tsv/repo"
-  git_exclude_env_testing "$tsv/repo"
+  git_exclude "$tsv/repo" '/.env.testing'
+  git_exclude "$tsv/repo" '/.env.testing'
   assert_eq "1" "$(grep -cxF '/.env.testing' "$tsv/repo/.git/info/exclude")" "excluded once"
   touch "$tsv/repo/.env.testing"
   assert_eq "" "$(git -C "$tsv/repo" status --porcelain)" "generated .env.testing is not committable"

@@ -2,7 +2,7 @@
 
 Details for worktree cases off the happy path (see `SKILL.md`). All commands shown as
 `sails <cmd>` — they forward to `sails worktree`, whose `--help` has the full flag list
-(`sails worktree --help`, `sails create --help` etc.).
+(`sails worktree --help`).
 
 ## Standalone flow (no harness)
 
@@ -16,7 +16,6 @@ it by hand:
   worktree your shell sits in).
 - Flags: `--fresh` (empty migrated DB vs. clone), `--no-up`, `--no-build`. Same flags apply
   to `adopt`.
-- NEVER `git worktree remove` by hand — always `sails cleanup <branch>`.
 
 `create`/`adopt` both run `npm run build`, so the test suite renders Inertia pages out of
 the box.
@@ -32,29 +31,23 @@ the box.
 - Re-wire in place (regenerate `compose.sail-worktree.yaml`, e.g. after an upgrade or a
   `teardown`, which deletes that file): `sails adopt --force` — reuses the existing DB;
   add `--fresh` to drop it and migrate an empty one instead.
-- Sweep leftovers from skipped teardowns (orphaned containers, unreferenced worktree DBs,
-  undeletable dirs): `sails prune` prints what it found (dry run); `sails prune --force`
-  removes it.
+- Leftovers of removed worktrees: `sails prune` lists them. After the user agrees,
+  `sails prune --force <name>...` deletes the named ones.
+- Stop the infra but keep the worktree: `sails teardown` inside it.
 
 ## If something fails
 
-- "main app not running" / "MySQL unreachable": run `sail up -d` (or `sails up`) in the
-  main checkout, retry. A `teardown` that hit this kept the worktree wired and exited
-  non-zero — retry it once MySQL is back, or `sails teardown --force-unwire` to unblock
-  `ExitWorktree` anyway (the databases stay behind; `sails prune` sweeps them once the
-  worktree itself is removed).
-- The worktree directory is gone but its infra isn't: `sails cleanup <branch> --force` still
-  works — it recomputes the container and DB names from the branch. It refuses if the path
-  that branch would have used now belongs to another worktree; use `sails prune` then.
-- Mid-flow failure: `create` prints a `cleanup <branch> --force` recovery command; `adopt`
-  prints `teardown`. Run the one it printed, then retry. Do not fall back to hand-rolled
-  `git worktree` + a second full stack.
-- After the user restarts the main stack (`sail down && sail up -d`): run
+- MySQL or the main app is down: the main stack has to run (`./vendor/bin/sail up -d` in the main checkout). Then run the
+  same command again.
+- `cleanup` says the worktree is in use, has uncommitted changes, or no worktree has that branch: nothing was
+  removed. Show the user the message.
+- The worktree folder is already gone: `sails prune` lists what is left.
+- `create` or `adopt` failed midway: it prints the command that undoes it. Ask before running one with `--force`,
+  then start again. Never fall back to `git worktree` plus a second stack.
+- After the user restarts the main stack (`./vendor/bin/sail down`, then `up -d`): run
   `sails worktree up <branch>` to reconnect the worktree to the recreated network.
-- `adopt` says the database already exists: leftover from an earlier worktree of the same
-  branch. Prefer `adopt --force --fresh` (drop + migrate clean) unless the user wants that
-  old data — then `adopt --force` reuses it as-is. Surface which you chose. If several
-  leftovers have piled up, run `sails prune` first.
+- `adopt` says the database already exists: ask the user. Keep the old data: `sails adopt --force`. Start empty:
+  `sails adopt --force --fresh`.
 
 ## Test database
 

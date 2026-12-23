@@ -106,14 +106,6 @@ detect_project_override() { # DIR -> filename or "" (status 1)
   return 1
 }
 
-# ---------- gitignore ----------
-
-gitignore_override() { # WT_DIR
-  local gi="$1/.gitignore"
-  grep -qxF 'compose.sail-worktree.yaml' "$gi" 2>/dev/null \
-    || printf '\ncompose.sail-worktree.yaml\n' >> "$gi"
-}
-
 # ---------- port allocation ----------
 # _used_ports / allocate_port take a DIRSRC: the NAME of a function that prints one
 # project directory per line. sail-worktree passes _all_checkout_dirs (its git

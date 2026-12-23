@@ -441,12 +441,12 @@ env_testing_is_ours() { # FILE -> 0 when sails generated it (safe to overwrite/r
 
 main_checkout_dir() {
   if [[ -n "${SWT_MAIN_DIR:-}" ]]; then ( cd "$SWT_MAIN_DIR" && pwd -P ); return; fi
-  git worktree list --porcelain | awk '/^worktree /{print $2; exit}'
+  git worktree list --porcelain | awk 'sub(/^worktree /,""){print; exit}'
 }
 
 list_worktree_paths() {
   # Anchor to the main checkout — cwd may be elsewhere when SWT_MAIN_DIR is set.
-  git -C "$(main_checkout_dir)" worktree list --porcelain | awk '/^worktree /{print $2}'
+  git -C "$(main_checkout_dir)" worktree list --porcelain | awk 'sub(/^worktree /,"")'
 }
 
 find_worktree_for_branch() { # BRANCH -> path
@@ -458,6 +458,28 @@ find_worktree_for_branch() { # BRANCH -> path
                    [[ "$br" == "$branch" ]] && { printf '%s' "$path"; return 0; } ;;
     esac
   done < <(git -C "$(main_checkout_dir)" worktree list --porcelain)
+  return 1
+}
+
+# Claude Code locks a worktree while a session uses it, so a lock means "in use".
+_worktree_lock_reason() { # PATH -> reason (status 1 when not locked)
+  local line path=""
+  while IFS= read -r line; do
+    case "$line" in
+      worktree\ *) path="${line#worktree }" ;;
+      locked*)     [[ "$path" == "$1" ]] && { line="${line#locked}"; printf '%s' "${line# }"; return 0; } ;;
+    esac
+  done < <(git -C "$(main_checkout_dir)" worktree list --porcelain)
+  return 1
+}
+
+_refuse_locked_worktree() { # CMD PATH -> status 1 (with the message) when the worktree is in use
+  local reason
+  [[ -d "$2" ]] || return 0
+  reason="$(_worktree_lock_reason "$2")" || return 0
+  echo "$1: $2 is in use by a session${reason:+ ($reason)}. Nothing was removed." >&2
+  echo "  If it is this session's worktree: call ExitWorktree with action \"keep\", then run this again." >&2
+  echo "  Otherwise ask the user." >&2
   return 1
 }
 
@@ -473,7 +495,7 @@ resolve_wt_branch() { # CMD [BRANCH] -> "PATH\tBRANCH"
     wt="$(find_worktree_for_branch "$branch")" || {
       echo "$cmd: no worktree for branch $branch" >&2
       echo "  If its directory was deleted, its container and databases can still be removed:" >&2
-      echo "    sail-worktree cleanup $branch --force   (or 'sail-worktree prune' for every orphan)" >&2
+      echo "    sails cleanup $branch --force   (or 'sails prune' for every orphan)" >&2
       return 1
     }
   else
@@ -502,13 +524,13 @@ main_db_image() {
   docker inspect -f '{{.Config.Image}}' "$cid" 2>/dev/null
 }
 
-# The generated .env.testing carries .env's secrets, so it must never show up as committable. The
-# repo-local exclude (shared by all worktrees) instead of .gitignore: that file is tracked.
-git_exclude_env_testing() { # WT
+# Hide a generated file through the repo-local exclude (shared by all worktrees). Not .gitignore:
+# that file is tracked, and the edit alone would make cleanup refuse a dirty worktree.
+git_exclude() { # WT PATTERN
   local exclude
   exclude="$(cd "$1" && git rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null)" || return 0
   mkdir -p "$(dirname "$exclude")"
-  grep -qxF '/.env.testing' "$exclude" 2>/dev/null || printf '/.env.testing\n' >> "$exclude"
+  grep -qxF -- "$2" "$exclude" 2>/dev/null || printf '%s\n' "$2" >> "$exclude"
 }
 
 # Start the private test server (if the override has one) and wait until it accepts TCP connections,
@@ -544,7 +566,7 @@ resolve_network() {
   if [[ -n "${SWT_NETWORK:-}" ]]; then printf '%s' "$SWT_NETWORK"; return; fi
   local app="${SWT_APP_SERVICE:-laravel.test}" cid
   cid="$(dc_main ps -q "$app" 2>/dev/null || true)"
-  [[ -z "$cid" ]] && { echo "sail-worktree: main app not running; run 'sail up -d' first." >&2; return 1; }
+  [[ -z "$cid" ]] && { echo "sail-worktree: main app not running; run './vendor/bin/sail up -d' in the main checkout first." >&2; return 1; }
   local net
   net="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$cid" \
     | swt_pick_infra_network "${SWT_TRAEFIK_NETWORK:-proxy}" || true)"
@@ -621,22 +643,21 @@ usage() {
 sail-worktree — git worktrees for Laravel Sail that share the main stack's infra.
 
 Usage:
-  sail-worktree create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]
-  sail-worktree adopt [--fresh] [--no-up] [--no-build] [--force]   # wire Sail infra onto the CURRENT worktree (--force re-wires + reuses the DB; --force --fresh drops it and migrates empty)
-  sail-worktree cleanup <branch> [--force] [--keep-db] [--delete-branch]
-  sail-worktree teardown [<branch>] [--keep-db] [--force-unwire]   # tear down infra; leave the git worktree
-                                  # --force-unwire: drop the 'wired' marker even when the DB drops failed (MySQL down), so ExitWorktree is never blocked
-  sail-worktree list
-  sail-worktree ports
-  sail-worktree prune [--force]   # sweep orphaned containers/DBs left by skipped teardowns (dry-run without --force)
-  sail-worktree up [<branch>]     # branch optional: defaults to the worktree you're in
-  sail-worktree down [<branch>]
-  sail-worktree dev [<branch>]    # background `composer dev` (vite/queue/reverb) for browser work
-  sail-worktree --help | --version
+  sails create <branch> [--fresh] [--base <ref>] [--no-up] [--no-build]
+  sails adopt [--fresh] [--no-up] [--no-build] [--force]   # wire Sail infra onto the CURRENT worktree (--force re-wires + reuses the DB; --force --fresh drops it and migrates empty)
+  sails cleanup <branch> [--force] [--keep-db] [--delete-branch]   # deletes the branch if it is merged; --force --delete-branch deletes it unmerged too
+  sails teardown [<branch>] [--keep-db] [--force-unwire]   # tear down infra; leave the git worktree
+                                  # --force-unwire: drop the 'wired' marker even when the DB drops failed (MySQL down)
+  sails worktree list
+  sails ports
+  sails prune [--force] [<name>...]   # list leftover containers/DBs; --force deletes them (only the named ones, if given)
+  sails worktree up [<branch>]     # branch optional: defaults to the worktree you're in
+  sails worktree down [<branch>]
+  sails dev [<branch>]    # background `composer dev` (vite/queue/reverb) for browser work
+  sails worktree --help | --version
 
-For the harness flow (keep the conversation, get worktree-rooted @-mention): let the agent
-create+enter the worktree (EnterWorktree), then 'adopt' here; 'teardown' + ExitWorktree to finish.
-'create'/'cleanup' are the standalone path (CLI makes and removes its own worktree).
+Start:  EnterWorktree, then 'sails adopt'. Without EnterWorktree: 'sails create <branch>'.
+Finish: ExitWorktree with action "keep", then 'sails cleanup <branch>' in the main checkout.
 
 Env overrides: SWT_WORKTREE_DIR, SWT_APP_PORT_BASE (8200), SWT_VITE_PORT_BASE (5274),
   SWT_REVERB_PORT_BASE (8090), SWT_APP_SERVICE (laravel.test), SWT_COMPOSE_FILE,
@@ -791,14 +812,14 @@ wire_worktree_env() { # WT BRANCH MAINDIR SLUG NEWDB MAINDB APPSVC NETKEY NET FR
   else
     render_override "$netkey" "$net" "$appsvc" $infra > "$wt/compose.sail-worktree.yaml"
   fi
-  gitignore_override "$wt"
+  git_exclude "$wt" '/compose.sail-worktree.yaml'
   # Wire COMPOSE_FILE so a plain `vendor/bin/sail` in the worktree uses the override
   # (and runs exec as the `sail` user, not root — avoiding root-owned files at cleanup).
   env_set "$wt/.env" COMPOSE_FILE "$(compose_file_env "$wt")"
   # Last: .env.testing mirrors the final .env.
   if [[ -n "$SWT_TEST_SERVER_IMAGE" ]]; then
     render_env_testing "$wt/.env" "$SWT_TEST_SERVER_HOST" > "$wt/.env.testing"
-    git_exclude_env_testing "$wt"
+    git_exclude "$wt" '/.env.testing'
   fi
 
   # In native mode Traefik routes reverb by hostname over the proxy network, independent of
@@ -832,7 +853,7 @@ start_worktree_app() { # WT BRANCH APPSVC FRESH NO_BUILD
     local buildlog="$wt/storage/logs/swt-build.log"
     if ! dc_wt "$wt" exec -T -u sail "$appsvc" npm run build >"$buildlog" 2>&1; then
       echo "warning: npm run build failed (see $buildlog) — render/browser tests may need a" >&2
-      echo "         manual build or 'sail-worktree dev $branch'" >&2
+      echo "         manual build or 'sails dev $branch'" >&2
       tail -n 15 "$buildlog" 2>/dev/null | sed 's/^/    /' >&2 || true
     fi
   fi
@@ -859,11 +880,11 @@ cmd_create() {
 
   # Pre-flight: ALL checks before ANY mutation (network, MySQL, path, and DB collisions).
   net="$(resolve_network)" || return 1
-  db_exec_sql "SELECT 1;" >/dev/null 2>&1 || { echo "create: MySQL unreachable (is 'sail up -d' running?)" >&2; return 1; }
-  [[ -e "$wt" ]] && { echo "create: $wt already exists — cleanup first." >&2; return 1; }
+  db_exec_sql "SELECT 1;" >/dev/null 2>&1 || { echo "create: MySQL is not reachable. Run './vendor/bin/sail up -d' in the main checkout first." >&2; return 1; }
+  [[ -e "$wt" ]] && { echo "create: $wt already exists. Ask the user whether to remove it. If yes: sails cleanup $branch --force" >&2; return 1; }
   # DB collision must be caught here, not at db_create after the worktree/.env exist.
   if db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$newdb';" 2>/dev/null | grep -qxF "$newdb"; then
-    echo "create: database '$newdb' already exists — cleanup first (or pick another branch)." >&2; return 1
+    echo "create: database '$newdb' is left over from an earlier worktree. 'sails prune' lists it; ask the user whether to delete it." >&2; return 1
   fi
   local exists=0
   git -C "$maindir" show-ref --verify --quiet "refs/heads/$branch" && exists=1 || true
@@ -874,7 +895,7 @@ cmd_create() {
   fi
 
   # From here on we mutate. Any failure prints the recovery command (cleared on success).
-  trap 'echo "create failed mid-flow. To recover: sail-worktree cleanup '"$branch"' --force" >&2' ERR
+  trap 'echo "create failed mid-flow. To recover: sails cleanup '"$branch"' --force" >&2' ERR
 
   echo "==> creating worktree $wt (branch $branch)"
   if [[ "$exists" == 1 ]]; then git -C "$maindir" worktree add "$wt" "$branch"
@@ -885,7 +906,7 @@ cmd_create() {
   if [[ "$no_up" == 1 ]]; then
     trap - ERR
     echo "Worktree created (not started). To finish:"
-    echo "  sail-worktree up $branch"
+    echo "  sails worktree up $branch"
     # cmd_up does not migrate, so for --fresh print the EXACT manual command.
     [[ "$fresh" == 1 ]] && echo "  (cd $wt && ./vendor/bin/sail artisan migrate)"
     # --no-up skips the asset build (no container); flag it for render/browser tests.
@@ -903,8 +924,8 @@ cmd_create() {
   echo "Work from here now:  cd $wt"
   echo "  Make this your working dir for the rest of the task — write plans, edit files, and run"
   echo "  ./vendor/bin/sail <artisan|npm|test|...> here, NOT in the main checkout. (cd back to the"
-  echo "  main checkout before 'sail-worktree cleanup $branch'.)"
-  echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
+  echo "  main checkout before 'sails cleanup $branch'.)"
+  echo "Front end:  assets are pre-built; for HMR / browser work run 'sails dev $branch'."
   sails_warn_missing_guard_hook "$maindir"
 }
 
@@ -925,13 +946,13 @@ cmd_adopt() {
   wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "adopt: not inside a git worktree" >&2; return 1; }
   if [[ "$wt" == "$maindir" ]]; then
     echo "adopt: this is the main checkout, not a worktree. Enter a worktree first" >&2
-    echo "  (the harness 'EnterWorktree', or 'git worktree add'), then run adopt there." >&2
+    echo "  ('EnterWorktree', then run adopt there), or use 'sails create <branch>'." >&2
     return 1
   fi
   if [[ -f "$wt/compose.sail-worktree.yaml" && "$force" == 0 ]]; then
-    echo "adopt: $wt is already wired (compose.sail-worktree.yaml present) — nothing to do." >&2
-    echo "  To regenerate the override (e.g. after a teardown or a sail-worktree upgrade), re-run with --force." >&2
-    return 1
+    echo "adopt: $wt is already wired (compose.sail-worktree.yaml present) — nothing to do."
+    echo "  App not running? sails worktree up. Setup failed halfway? sails teardown, then sails adopt"
+    return 0
   fi
   branch="$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   [[ -z "$branch" || "$branch" == HEAD ]] && { echo "adopt: worktree is on a detached HEAD — check out a branch first" >&2; return 1; }
@@ -945,7 +966,7 @@ cmd_adopt() {
 
   # Preflight (the worktree already exists; check network, MySQL, and DB collision).
   net="$(resolve_network)" || return 1
-  db_exec_sql "SELECT 1;" >/dev/null 2>&1 || { echo "adopt: MySQL unreachable (is 'sail up -d' running in main?)" >&2; return 1; }
+  db_exec_sql "SELECT 1;" >/dev/null 2>&1 || { echo "adopt: MySQL is not reachable. Run './vendor/bin/sail up -d' in the main checkout first." >&2; return 1; }
   if db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$newdb';" 2>/dev/null | grep -qxF "$newdb"; then
     # An existing DB is a collision on a first adopt, but on --force it's this branch's own
     # leftover (teardown --keep-db, or a skipped cleanup) — reuse it, or with --fresh drop it
@@ -957,20 +978,20 @@ cmd_adopt() {
       reuse_db=1
     else
       echo "adopt: database '$newdb' already exists — likely left over from an earlier worktree of this branch (skipped cleanup, or teardown --keep-db)." >&2
-      echo "  Reuse its (possibly stale) data:  sail-worktree adopt --force" >&2
-      echo "  Start clean instead:              sail-worktree adopt --force --fresh   (drops it, migrates empty)" >&2
-      echo "  Sweep ALL leftovers first:        sail-worktree prune" >&2
+      echo "  Reuse its (possibly stale) data:  sails adopt --force" >&2
+      echo "  Start clean instead:              sails adopt --force --fresh   (drops it, migrates empty)" >&2
+      echo "  Sweep ALL leftovers first:        sails prune" >&2
       return 1
     fi
   fi
 
-  trap 'echo "adopt failed mid-flow. To recover: run '\''sail-worktree teardown'\'' in this worktree." >&2' ERR
+  trap 'echo "adopt failed mid-flow. To recover: run '\''sails teardown'\'' in this worktree." >&2' ERR
   echo "==> $([[ "$force" == 1 ]] && echo re-wiring || echo wiring) Sail infra onto $wt (branch $branch)"
   wire_worktree_env "$wt" "$branch" "$maindir" "$slug" "$newdb" "$maindb" "$appsvc" "$netkey" "$net" "$fresh" "$reuse_db"
 
   if [[ "$no_up" == 1 ]]; then
     trap - ERR
-    echo "Worktree wired (not started). Boot it with: sail-worktree up $branch"
+    echo "Worktree wired (not started). Boot it with: sails worktree up $branch"
     [[ "$fresh" == 1 ]] && echo "  (then ./vendor/bin/sail artisan migrate)"
     sails_warn_missing_guard_hook "$maindir"
     return 0
@@ -981,8 +1002,8 @@ cmd_adopt() {
   echo ""
   echo "Ready:  $(worktree_url "$wt")"
   echo "You're already in the worktree — run ./vendor/bin/sail <artisan|npm|test|...> here."
-  echo "Front end:  assets are pre-built; for HMR / browser work run 'sail-worktree dev $branch'."
-  echo "Done?  Run 'sail-worktree teardown' here, then remove the worktree (ExitWorktree)."
+  echo "Front end:  assets are pre-built; for HMR / browser work run 'sails dev $branch'."
+  echo "Done?  ExitWorktree with action \"keep\", then in the main checkout:  sails cleanup $branch"
   sails_warn_missing_guard_hook "$maindir"
 }
 
@@ -1077,6 +1098,16 @@ _teardown_infra() { # WT BRANCH KEEP_DB
   fi
 }
 
+# Checks main itself: `branch -d` alone also deletes a branch that is only merged to its upstream.
+_delete_branch_if_merged() { # MAINDIR BRANCH
+  if git -C "$1" merge-base --is-ancestor "refs/heads/$2" HEAD 2>/dev/null \
+    && git -C "$1" branch -d "$2" >/dev/null 2>&1; then
+    echo "  branch $2 deleted (already merged)"
+  else
+    echo "  branch $2 kept"
+  fi
+}
+
 cmd_cleanup() {
   local branch="" force=0 keep_db=0 del_branch=0
   while [[ $# -gt 0 ]]; do case "$1" in
@@ -1089,6 +1120,12 @@ cmd_cleanup() {
   # _teardown_infra can still recompute and drop its container and databases.
   local wt fallback=0
   wt="$(find_worktree_for_branch "$branch")" || {
+    if [[ "$force" == 0 ]]; then
+      echo "cleanup: no worktree has the branch '$branch'. Nothing was removed. Worktree branches:" >&2
+      git -C "$(main_checkout_dir)" worktree list --porcelain | sed -n '1,/^$/d; s|^branch refs/heads/|  |p' >&2
+      echo "  If the folder is already gone, 'sails prune' lists what is left of it." >&2
+      return 1
+    fi
     fallback=1
     wt="$(worktree_dir "$(swt_slugify "$branch")")"
     # Slugs are many-to-one (feat/x, feat-x and Feat_X all slug to feat_x), so the derived
@@ -1096,15 +1133,28 @@ cmd_cleanup() {
     if _dir_is_live_worktree "$wt" || _path_is_registered_worktree "$wt"; then
       echo "cleanup: no worktree is registered for branch $branch, and the path it would have used" >&2
       echo "  ($wt) belongs to another branch — refusing to tear that one down." >&2
-      echo "  Sweep orphaned infra instead:  sail-worktree prune" >&2
+      echo "  Sweep orphaned infra instead:  sails prune" >&2
       return 1
     fi
   }
 
-  # Only uncommitted changes block (branch is kept by default).
+  if [[ "$wt" == "$(main_checkout_dir)" ]]; then
+    echo "cleanup: '$branch' is checked out in the main checkout, not in a worktree. Nothing was removed." >&2
+    return 1
+  fi
+  _refuse_locked_worktree cleanup "$wt" || return 1
+
   if [[ "$force" == 0 && -d "$wt" ]] && [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
-    echo "cleanup: $wt has uncommitted changes. Commit them or pass --force." >&2
+    echo "cleanup: $wt has uncommitted changes. Nothing was removed. Ask the user what to do with them:" >&2
     git -C "$wt" status --short >&2
+    return 1
+  fi
+
+  # Removing the folder without its databases would create the leftover this command prevents.
+  if [[ "$force" == 0 && "$keep_db" == 0 && -n "$(env_get "$(_main_env)" DB_DATABASE)" ]] \
+    && ! db_exec_sql "SELECT 1;" >/dev/null 2>&1; then
+    echo "cleanup: MySQL is not reachable. Nothing was removed." >&2
+    echo "  Start the main stack (./vendor/bin/sail up -d in the main checkout), then run the same command again." >&2
     return 1
   fi
 
@@ -1141,7 +1191,7 @@ cmd_cleanup() {
     if [[ "$force" == 1 ]]; then
       git -C "$maindir" branch -D "$branch" || echo "warning: could not delete branch $branch" >&2
     else
-      git -C "$maindir" branch -d "$branch" || echo "warning: branch $branch not deleted (unmerged? re-run cleanup with --force, or delete it manually)" >&2
+      git -C "$maindir" branch -d "$branch" || echo "warning: branch $branch not deleted (unmerged?). Ask the user before deleting it with git." >&2
     fi
   fi
 
@@ -1149,19 +1199,20 @@ cmd_cleanup() {
   if [[ "$removed" == 1 && ! -d "$wt" ]]; then
     if [[ "${SWT_DROP_FAILED:-0}" == 1 ]]; then
       echo "cleanup: removed the worktree for $branch, but its databases could not be dropped (MySQL unreachable?)." >&2
-      echo "  Sweep them once MySQL is back:  sail-worktree prune --force" >&2
+      echo "  Once MySQL is back, list them:  sails prune" >&2
       return 1
     fi
     if [[ "$fallback" == 1 ]]; then
       echo "no worktree registered for $branch — removed any leftover container and databases${SWT_TARGET_DBS:+ (recomputed names: $SWT_TARGET_DBS)}"
     else
       echo "cleaned up $branch"
+      [[ "$del_branch" == 1 ]] || _delete_branch_if_merged "$maindir" "$branch"
     fi
   else
     if [[ "${SWT_DROP_FAILED:-0}" == 1 ]]; then
       echo "cleanup: removed the container for $branch, but its databases could not be dropped" >&2
       echo "  (MySQL unreachable?) and $wt could NOT be deleted." >&2
-      echo "  Sweep the databases once MySQL is back:  sail-worktree prune --force" >&2
+      echo "  Once MySQL is back, list them:  sails prune" >&2
     else
       echo "cleanup: removed the container and database for $branch, but could NOT delete $wt" >&2
     fi
@@ -1173,9 +1224,7 @@ cmd_cleanup() {
 }
 
 # Tear down a worktree's Sail infra (container + database) WITHOUT removing the git worktree —
-# the counterpart to `adopt` for the harness flow, where ExitWorktree owns worktree removal.
-# Run from inside the worktree, or pass a <branch>. Must run BEFORE ExitWorktree so root-owned
-# files are reclaimed while the container is still up (otherwise removal can be blocked).
+# the counterpart to `adopt`. Run from inside the worktree, or pass a <branch>.
 cmd_teardown() {
   local branch="" keep_db=0 force_unwire=0
   while [[ $# -gt 0 ]]; do case "$1" in
@@ -1184,27 +1233,29 @@ cmd_teardown() {
     -*) echo "teardown: unknown flag $1" >&2; return 2;;
     *) branch="$1";; esac; shift; done
 
-  local wt; IFS=$'\t' read -r wt branch < <(resolve_wt_branch teardown "$branch") || return 1
+  local wt named="$branch"; IFS=$'\t' read -r wt branch < <(resolve_wt_branch teardown "$branch") || return 1
+  if [[ -n "$named" && "$(git rev-parse --show-toplevel 2>/dev/null || true)" != "$wt" ]]; then
+    _refuse_locked_worktree teardown "$wt" || return 1
+  fi
 
   _teardown_infra "$wt" "$branch" "$keep_db"
   if [[ "${SWT_DROP_FAILED:-0}" == 1 && "$force_unwire" == 0 ]]; then
     echo "teardown: the database drops failed, so the infra is NOT fully torn down." >&2
     echo "  compose.sail-worktree.yaml is kept — this worktree still counts as wired." >&2
-    echo "  Retry once MySQL is back:  sail-worktree teardown $branch" >&2
-    echo "  Or unwire regardless (leaves the databases for 'sail-worktree prune'):" >&2
-    echo "    sail-worktree teardown $branch --force-unwire" >&2
+    echo "  Retry once MySQL is back:  sails teardown $branch" >&2
+    echo "  Or unwire regardless (leaves the databases for 'sails prune'):" >&2
+    echo "    sails teardown $branch --force-unwire" >&2
     return 1
   fi
   # Remove the override marker: "compose.sail-worktree.yaml present" now reliably means
   # "infra wired" — hooks and prune key on it. Re-wire later with 'adopt --force'.
   rm -f "$wt/compose.sail-worktree.yaml"
   if [[ "${SWT_DROP_FAILED:-0}" == 1 ]]; then
-    echo "warning: unwired with --force-unwire despite failed database drops — 'sail-worktree prune'" >&2
+    echo "warning: unwired with --force-unwire despite failed database drops — 'sails prune'" >&2
     echo "  sweeps them once this worktree itself is removed (until then they still count as in use)." >&2
   fi
   echo "torn down Sail infra for ${branch:-$wt} (container$([[ "$keep_db" == 0 ]] && echo " + database"))."
-  echo "  The git worktree is left in place — remove it with the harness (ExitWorktree),"
-  echo "  or 'sail-worktree cleanup $branch' if it was made by 'create'."
+  echo "  The worktree itself is still there. To remove it, run in the main checkout:  sails cleanup $branch"
 }
 
 worktree_url() { # WT -> the advertised app URL (hostname in native mode, localhost:port otherwise)
@@ -1263,27 +1314,33 @@ _orphan_containers() { # -> NAME\tDIR lines
 }
 
 # Databases legitimately in use: main's runtime + test DB, every registered worktree's runtime +
-# per-worktree test DB, and the runtime + test DB of every sails-adopted project under SAILS_ROOTS
+# per-worktree test DB, and the runtime + test DB of every sails-adopted project
 # (shared-infra neighbours whose names could otherwise collide with this project's `<db>_<slug>`
 # worktree patterns). Test DBs are folded in so the prune sweep never drops a live `testing_<slug>`.
 _dbs_in_use() {
   local maind; maind="$(main_checkout_dir)"
   env_get "$maind/.env" DB_DATABASE
-  main_test_db "$maind" 2>/dev/null || true
-  local d
+  main_test_db "$maind" 2>/dev/null && echo || true   # it prints no newline itself
+  local d branch slug maindb testbase
   while IFS= read -r d; do
     [[ -f "$d/.env" ]] || continue
     env_get "$d/.env" DB_DATABASE
     env_get "$d/.env" SWT_TEST_DB_DATABASE
   done < <(list_worktree_paths)
-  local IFS=':' r
-  for r in ${SAILS_ROOTS:-}; do
-    for d in "$r"/*/; do
-      [[ -f "${d}compose.sails.yaml" && -f "${d}.env" ]] || continue
-      env_get "${d}.env" DB_DATABASE
-      main_test_db "${d%/}" 2>/dev/null || true
-    done
-  done
+  # adopt rewrites .env in steps, so for a moment it names main's databases: count the computed
+  # names too, or a parallel session's live databases would look like leftovers.
+  maindb="$(env_get "$maind/.env" DB_DATABASE)"
+  testbase="$(main_test_db "$maind" 2>/dev/null || true)"
+  while IFS= read -r branch; do
+    slug="$(swt_slugify "$branch")"
+    swt_db_name "$maindb" "$slug" "$branch"; echo
+    if [[ -n "$testbase" ]]; then swt_test_db_name "$testbase" "$slug" "$branch"; echo; fi
+  done < <(git -C "$maind" worktree list --porcelain | sed -n '1,/^$/d; s|^branch refs/heads/||p')
+  while IFS= read -r d; do
+    [[ -f "$d/.env" ]] || continue
+    env_get "$d/.env" DB_DATABASE
+    main_test_db "$d" 2>/dev/null && echo || true
+  done < <(sails_project_dirs)
   return 0
 }
 
@@ -1300,15 +1357,48 @@ _prune_db_where() { # MAINDB [TESTBASE]
   printf '%s' "$w"
 }
 
+# Databases matching this project's worktree patterns that nothing uses. A live database's
+# `--parallel` children (<db>_test_<n>) count as in use. Status 1 when that can't be determined.
+_orphan_dbs() { # MAINDB [TESTBASE] -> one name per line
+  local all in_use
+  all="$(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE $(_prune_db_where "$1" "${2:-}");" 2>/dev/null)" || return 1
+  in_use="$(_dbs_in_use | sed '/^$/d')"
+  grep -qxF -- "$1" <<<"$in_use" || return 1
+  awk 'NR==FNR { used[$0]; next }
+       { base=$0; sub(/_test_[0-9]+$/, "", base) }
+       $0 != "" && !($0 in used) && !(base in used)' <(printf '%s\n' "$in_use") <(printf '%s\n' "$all")
+}
+
+# Shown after create/adopt/cleanup: Claude Code removes some worktrees itself without running any
+# hook, so the next regular command is where their leftovers get noticed. Read-only.
+report_leftovers() {
+  local maindir maindb testbase names
+  maindir="$(main_checkout_dir)"
+  maindb="$(env_get "$maindir/.env" DB_DATABASE)"
+  testbase="$(main_test_db "$maindir" 2>/dev/null || true)"
+  names="$(_orphan_containers | cut -f1; [[ -z "$maindb" ]] || _orphan_dbs "$maindb" "$testbase" || true)"
+  [[ -n "$names" ]] || return 0
+  echo ""
+  echo "Leftovers of removed worktrees (verify none belongs to another project):"
+  sed 's/^/  /' <<<"$names"
+  echo "Finish your task first, then ask the user whether to delete them. Only if they say yes:"
+  _print_prune_command "$names"
+}
+
+# Names the items, so that what gets deleted is what the user approved.
+_print_prune_command() { # NAMES (one per line)
+  echo "  sails prune --force $(sed '/^$/d' <<<"$1" | paste -sd ' ' -)"
+}
+
 # Sweep leftovers from skipped teardowns: containers whose worktree dir is gone, worktree
 # databases nothing references, and undeletable leftover dirs. Dry-run by default so an
-# agent (or human) reviews the list; --force removes. This is the safety net for the
-# harness flow's failure mode where ExitWorktree ran before `sail-worktree teardown`.
+# agent (or human) reviews the list; --force removes.
 cmd_prune() {
-  local force=0
+  local force=0 only=""
   while [[ $# -gt 0 ]]; do case "$1" in
     --force) force=1;;
-    *) echo "prune: unknown argument $1" >&2; return 2;;
+    -*) echo "prune: unknown flag $1" >&2; return 2;;
+    *) only+="$1"$'\n';;
   esac; shift; done
 
   local maindir; maindir="$(main_checkout_dir)" \
@@ -1320,15 +1410,24 @@ cmd_prune() {
   maindb="$(env_get "$maindir/.env" DB_DATABASE)"
   testbase="$(main_test_db "$maindir" 2>/dev/null || true)"
   if [[ -n "$maindb" ]] && db_exec_sql "SELECT 1;" >/dev/null 2>&1; then
-    orphan_dbs="$(db_exec_sql "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE $(_prune_db_where "$maindb" "$testbase");" 2>/dev/null \
-      | grep -vxF -f <(_dbs_in_use | sed '/^$/d') || true)"
+    orphan_dbs="$(_orphan_dbs "$maindb" "$testbase")" \
+      || { echo "prune: could not tell which databases are in use — skipping them." >&2; orphan_dbs=""; }
   else
-    echo "prune: MySQL unreachable — skipping the database sweep (run 'sail up -d' in main and re-run)." >&2
+    echo "prune: MySQL unreachable — skipping the database sweep (run './vendor/bin/sail up -d' in the main checkout, then try again)." >&2
+  fi
+
+  local name dir db
+  if [[ -n "$only" ]]; then
+    while IFS= read -r name; do
+      [[ -z "$name" ]] || grep -qxF -- "$name" <<<"$(cut -f1 <<<"$orphan_cts")"$'\n'"$orphan_dbs" \
+        || echo "prune: $name is not a leftover — skipping it." >&2
+    done <<<"$only"
+    orphan_cts="$(awk -F'\t' 'NR==FNR { want[$0]; next } $1 != "" && ($1 in want)' <(printf '%s' "$only") <(printf '%s\n' "$orphan_cts"))"
+    orphan_dbs="$(awk 'NR==FNR { want[$0]; next } $0 != "" && ($0 in want)' <(printf '%s' "$only") <(printf '%s\n' "$orphan_dbs"))"
   fi
 
   if [[ -z "$orphan_cts" && -z "$orphan_dbs" ]]; then echo "prune: nothing to prune."; return 0; fi
 
-  local name dir db
   [[ -n "$orphan_cts" ]] && {
     echo "orphaned containers (worktree dir gone or dead):"
     while IFS=$'\t' read -r name dir; do printf '  %s  (was %s)\n' "$name" "$dir"; done <<<"$orphan_cts"
@@ -1340,7 +1439,8 @@ cmd_prune() {
 
   if [[ "$force" == 0 ]]; then
     echo ""
-    echo "Dry run — nothing removed. Re-run as 'sail-worktree prune --force' to remove the above."
+    echo "Dry run — nothing removed. Ask the user whether to delete them. Only if they say yes:"
+    _print_prune_command "$(cut -f1 <<<"$orphan_cts")"$'\n'"$orphan_dbs"
     return 0
   fi
 
@@ -1386,7 +1486,7 @@ cmd_list() {
   local orph; orph="$(_orphan_containers)"
   if [[ -n "$orph" ]]; then
     echo ""
-    echo "orphaned containers (worktree dir gone — run 'sail-worktree prune'):"
+    echo "orphaned containers (worktree dir gone — run 'sails prune'):"
     while IFS=$'\t' read -r d branch; do printf '  %s  (was %s)\n' "$d" "$branch"; done <<<"$orph"
   fi
 }
@@ -1476,7 +1576,7 @@ cmd_dev() {
     echo "  App:   $(worktree_url "$wt")"
     echo "  Vite:  port $vite_port (HMR)"
     echo "  Logs:  $wt/storage/logs/swt-dev.log"
-    echo "  Stops with 'sail-worktree down $branch' or 'cleanup $branch'."
+    echo "  Stops with 'sails worktree down $branch' or 'cleanup $branch'."
   else
     echo "warning: Vite dev server not ready after 60s — check $wt/storage/logs/swt-dev.log" >&2
     return 1
@@ -1488,7 +1588,13 @@ main() {
   case "$sub" in
     ''|-h|--help)  usage; [[ "$sub" == '' ]] && return 1 || return 0 ;;
     -V|--version)  printf 'sail-worktree %s\n' "$SWT_VERSION"; return 0 ;;
-    create|adopt|cleanup|teardown|list|ports|prune|up|down|dev) "cmd_$sub" "$@" ;;
+    create|adopt|cleanup)
+      # Resolved first: cleanup may delete the folder we stand in.
+      local maindir; maindir="$(main_checkout_dir 2>/dev/null || true)"
+      "cmd_$sub" "$@"
+      [[ -n "$maindir" && " $* " != *" --keep-db "* ]] || return 0
+      ( cd "$maindir" && SWT_MAIN_DIR="$maindir" report_leftovers ) 2>/dev/null || true ;;
+    teardown|list|ports|prune|up|down|dev) "cmd_$sub" "$@" ;;
     *) printf 'sail-worktree: unknown command "%s"\n\n' "$sub" >&2; usage >&2; return 2 ;;
   esac
 }

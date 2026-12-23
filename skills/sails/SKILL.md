@@ -1,6 +1,6 @@
 ---
 name: sails
-description: MUST use when starting OR finishing isolated branch/feature work in a Laravel Sail (Docker) project — creates and tears down git worktrees that reuse the main stack's infra (MySQL/Redis/Mailpit) instead of booting a second stack. Use instead of raw `git worktree`. ALSO covers running MAIN Sail projects side by side (hostname routing via a shared Traefik proxy, auto-unique ports) — use instead of raw `sail up` when projects run concurrently or `sail up` hits a port conflict. Triggers on "start a worktree", "isolated branch", parallel feature work in a Sail repo, "close/remove/tear down the worktree", leftover worktree containers, AND on "set up sails", "adopt this project", "run these projects in parallel", port-conflict errors on :80/:3306/:5173, "release from sails".
+description: MUST use to start, finish or remove a git worktree or isolated branch in a Laravel Sail project (instead of `git worktree`), to clean up leftover worktree containers or databases, to set up, release or run several Sail projects side by side with `sails`, or when `sail up` hits a port conflict.
 ---
 
 # sails
@@ -11,33 +11,26 @@ is a Laravel Sail project (base compose defines a `laravel.test` / `sail-*` serv
 `.env` exists). Worktree subcommands run via `sails worktree <cmd>` (alias `wt`) — the
 verbatim form, and the one to use when a flat spelling is ambiguous.
 
-## Worktrees (the main flow)
+## Start a worktree
 
-Never set up worktrees by hand (`git worktree` + a second `sail up`) — that causes the port
-conflicts and wasted setup this tool avoids. In a session with `EnterWorktree`, use this
-path — it relocates *this* session into the worktree (conversation preserved), making cwd,
-git, and `@`-mention worktree-scoped:
+1. `EnterWorktree`
+2. `sails adopt`
 
-1. `EnterWorktree` — creates and enters the worktree; the session is now rooted in it.
-2. `sails adopt` (run *in the worktree*) — wires the shared infra (DB, ports,
-   `COMPOSE_FILE`, compose override, container up) onto it, and builds the frontend so
-   tests render Inertia pages. It also symlinks gitignored agent config (`CLAUDE.md`,
-   `.claude/skills`, …) from the main checkout — never copy those in by hand.
-3. Do the work — you're already cwd'd there; edits, plans, tests all land in the worktree.
-4. `sails teardown` — stops the container + drops the DB. **Run BEFORE removing the
-   worktree** (it reclaims root-owned files while the container is up).
-5. `ExitWorktree` — removes the worktree + branch.
+No `EnterWorktree` tool: `sails create <branch>` instead of both steps, then `cd` to the path it prints.
 
-**INVARIANT — never call `ExitWorktree` (or remove the worktree any other way) while
-`compose.sail-worktree.yaml` exists in it.** That file means live infra: skipping `teardown`
-strands a running container and a database. If that already happened, recover with
-`sails cleanup <branch> --force` (works after the directory is gone — it recomputes the
-container and DB names from the branch), or `sails prune` to sweep every orphan at once
-(dry-run; `--force` to remove).
+## Finish a worktree
 
-If `teardown` can't reach MySQL it keeps the worktree wired and exits non-zero, so
-`ExitWorktree` stays blocked. Escape with `sails teardown --force-unwire` (leaves the
-databases; `sails prune` sweeps them once the worktree itself is removed).
+1. `ExitWorktree` with `action: "keep"`. If it says no session is active, go on.
+2. In the main checkout: `sails cleanup <branch>` (`git worktree list` shows the branch).
+
+This deletes the folder, container and databases. The branch is deleted only if it is merged.
+
+## Worktree rules
+
+- Never remove a worktree any other way: no `action: "remove"`, no `git worktree remove`, no `rm`.
+- If a `sails` command fails, show the user its message and wait. Never commit, discard, unlock or use `--force`
+  without their yes.
+- If leftovers are listed, finish your task, then ask the user whether to delete them. If yes, run the command shown.
 
 ## Running commands
 
@@ -46,8 +39,7 @@ so plain `sail` picks up the override (shared network, no second stack) and runs
 `sail` user. **Never** use raw `docker compose exec laravel.test …` — it runs as **root**
 and leaves root-owned files the host can't delete, which breaks cleanup.
 
-Trust the CLI's output: it prints the Ready URL, frontend hint, and (on failure) the
-recovery command. Surface the app URL and relay any warning verbatim.
+Tell the user the app URL `sails` prints, and any warning word for word.
 
 ## Main projects (side-by-side stacks)
 
@@ -72,12 +64,11 @@ Two `.env` keys cover what auto can't know (`SAILS_ROUTES`, `SAILS_PUBLISH`) →
 
 ## Off the happy path
 
-- **Worktrees** → read `worktrees.md` (this skill dir) when you hit: **no harness** (plain
-  CLI, can't relocate a session) → standalone `sails create`/`cleanup` flow; **browser /
+- **Worktrees** → read `worktrees.md` (this skill dir) when you hit: **no `EnterWorktree`** →
+  standalone `sails create` flow; **browser /
   Playwright / UI verification** → `sails dev`; **Traefik-native mode** (hostname URLs);
   **websockets/Reverb** not working; **something failed** or main was restarted;
-  **leftovers** (orphaned containers/DBs, "database already exists") → `prune`,
-  `adopt --force`; other commands (`list`, `ports`, `down`/`up`, flag meanings).
+  **leftovers** (orphaned containers/DBs, "database already exists"); other commands (`list`, `ports`, `down`/`up`, flag meanings).
 - **Projects** → read `reference.md` when you hit: white screen / CORS on `@vite/client`;
   an extra container (Etherpad, MinIO console, …) needing a URL → `SAILS_ROUTES`; hardcoded
   Vite ports → fix-the-project snippet or `SAILS_PUBLISH`; port collisions, proxy

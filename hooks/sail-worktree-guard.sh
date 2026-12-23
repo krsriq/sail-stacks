@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# Claude Code hook guard for sail-worktree — deterministic enforcement of the
-# teardown-before-exit ordering that prompt instructions alone can't guarantee
-# (lighter models skip them). Wire it up per hooks/README.md:
+# Claude Code hook guard for sail-worktree — enforces what prompt instructions alone can't
+# guarantee (lighter models skip them). Wire it up per hooks/README.md:
 #
-#   PreToolUse[ExitWorktree]  — BLOCK leaving a worktree whose Sail infra is still
-#                               wired (compose.sail-worktree.yaml present), telling
-#                               the agent to run `sail-worktree teardown` first.
-#   PostToolUse[EnterWorktree] — in a Sail project, feed the agent a reminder to run
-#                               `sail-worktree adopt`.
+#   PreToolUse[ExitWorktree]  — BLOCK removing a worktree whose Sail infra is still
+#                               wired (compose.sail-worktree.yaml present). Action
+#                               "keep" passes: `sails cleanup` finishes the job.
+#   PostToolUse[EnterWorktree] — in a Sail project, tell the agent how to start and finish.
 #
 # Escape hatch: SWT_GUARD_DISABLE=1 skips all checks.
 set -euo pipefail
@@ -16,11 +14,11 @@ set -euo pipefail
 
 input="$(cat)"
 
-# Read a top-level string field from the hook's stdin JSON. jq when available;
+# Read a top-level or tool_input string field from the hook's stdin JSON. jq when available;
 # otherwise a sed fallback good enough for the simple values we need (paths, names).
 json_get() { # KEY
   if command -v jq >/dev/null 2>&1; then
-    printf '%s' "$input" | jq -r --arg k "$1" '.[$k] // empty'
+    printf '%s' "$input" | jq -r --arg k "$1" '.[$k] // .tool_input[$k]? // empty'
   else
     printf '%s' "$input" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
   fi
@@ -45,20 +43,28 @@ cwd="$(json_get cwd)"
 
 case "$event:$tool" in
   PreToolUse:ExitWorktree)
-    if [[ -n "$cwd" && -f "$cwd/compose.sail-worktree.yaml" ]]; then
+    [[ "$(json_get action)" == keep ]] && exit 0
+    # cwd may be a subfolder.
+    root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
+    root="${root:-$cwd}"
+    if [[ -n "$root" && -f "$root/compose.sail-worktree.yaml" ]]; then
+      branch="$(git -C "$root" symbolic-ref --short -q HEAD 2>/dev/null || true)"
       # Exit 2 blocks the tool call; stderr is fed back to the agent.
-      echo "BLOCKED: this worktree's Sail infra is still wired (compose.sail-worktree.yaml present)." >&2
-      echo "Run 'sail-worktree teardown' here FIRST — it stops the container, drops the worktree DB," >&2
-      echo "and reclaims root-owned files while the container is still up. Then retry ExitWorktree." >&2
-      echo "If teardown cannot finish (MySQL unreachable), escape with 'sail-worktree teardown --force-unwire'" >&2
-      echo "— or set SWT_GUARD_DISABLE=1 to skip this guard entirely." >&2
+      echo "BLOCKED: this would leave the worktree's container and databases behind. Nothing was removed." >&2
+      echo "1. Call ExitWorktree with action \"keep\"." >&2
+      echo "2. In the main checkout run: sails cleanup ${branch:-<branch>}" >&2
       exit 2
     fi
     ;;
   PostToolUse:EnterWorktree)
     is_sail_project "$cwd" || exit 0
-    printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}\n' \
-      "This project uses sail-worktree. Before running the app, artisan, or tests in this worktree, run 'sail-worktree adopt' here (invoke the sail-worktree skill if available). When the work is finished, run 'sail-worktree teardown' BEFORE ExitWorktree."
+    finish="To finish: ExitWorktree with action 'keep', then 'sails cleanup <branch>' in the main checkout."
+    if [[ -f "$cwd/compose.sail-worktree.yaml" ]]; then
+      start="This worktree is already set up. If its app is not running: sails worktree up."
+    else
+      start="Laravel Sail project: run 'sails adopt' in this worktree before anything else."
+    fi
+    printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}\n' "$start $finish"
     ;;
 esac
 exit 0

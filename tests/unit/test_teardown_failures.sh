@@ -36,8 +36,8 @@ _tf_out="$(_tf_teardown_run 1)" || _tf_rc=$?
 assert_eq 1 "$_tf_rc"                                                     "teardown with failed drops exits non-zero"
 assert_eq yes "$([[ -f "$_tf_marker" ]] && echo yes || echo no)"          "failed drops keep compose.sail-worktree.yaml"
 assert_contains "$_tf_out" "could not drop DB myapp_wtslug"               "the failed runtime DB drop is reported"
-assert_contains "$_tf_out" "sail-worktree teardown $_tf_branch"           "the resume command is printed"
-assert_contains "$_tf_out" "sail-worktree teardown $_tf_branch --force-unwire" "the escape hatch is printed"
+assert_contains "$_tf_out" "sails teardown $_tf_branch"           "the resume command is printed"
+assert_contains "$_tf_out" "sails teardown $_tf_branch --force-unwire" "the escape hatch is printed"
 
 # --- (b) --force-unwire escapes regardless of the drop failures ---
 _tf_rc=0
@@ -74,6 +74,6 @@ _tf_out="$( (
   cmd_cleanup --force "$_tf_branch"
 ) 2>&1 )" || _tf_rc=$?
 assert_eq 1 "$_tf_rc"                                                     "cleanup with failed drops exits non-zero"
-assert_contains "$_tf_out" "sail-worktree prune --force"                  "cleanup points at prune to sweep the leftover DBs"
+assert_contains "$_tf_out" "sails prune"                  "cleanup points at prune to sweep the leftover DBs"
 
 rm -rf "$_tf_tmp"

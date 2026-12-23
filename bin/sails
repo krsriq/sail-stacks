@@ -786,7 +786,7 @@ Usage:
   sails list                             # every project (+ nested sail-worktree list): slug, dir, running?, URLs, DB port
   sails release [dir]                    # down + un-wire (.env reverted, marker removed)
   sails install-hooks [dir] [--force]    # wire the worktree guard into .claude/settings.json
-                                         # (blocks ExitWorktree while infra is still up);
+                                         # (blocks removing a worktree while infra is up);
                                          # --force writes it even when a user-level install covers it
   sails install-hooks --user             # same, once, into ~/.claude/settings.json for every
                                          # project (no [dir]; the guard is inert elsewhere)
@@ -800,7 +800,8 @@ Worktrees (more sails on the same boat) — forwarded to the sail-worktree backe
   sails worktree <cmd> [args...]         # canonical form, forwards VERBATIM (alias: wt) —
                                          # e.g. `sails worktree up <branch>` from anywhere
   sails create <branch>                  # isolated worktree sharing this project's infra
-  sails cleanup <branch>                 # remove a worktree (teardown first, inside it!)
+  sails cleanup <branch>                 # remove a worktree: container, databases, folder,
+                                         # and its branch if merged
   sails dev [<branch>]                   # live dev stack (Vite HMR + queue + reverb)
   sails teardown | ports | prune         # see `sails worktree --help` for details
 Inside a linked worktree, up/down/adopt also forward (worktree-scoped there);

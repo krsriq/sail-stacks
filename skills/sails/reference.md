@@ -24,7 +24,7 @@ Details for cases off the happy path (see `SKILL.md`). Flags are also in `sails 
   projects, so global is safe; a project-level install then reports it's already covered and
   writes nothing — `--force` writes the project file regardless.
 - `sails teardown [--force-unwire]` — failed DB drops (MySQL down) keep the worktree wired and
-  exit non-zero; `--force-unwire` unwires anyway so `ExitWorktree` isn't blocked, leaving the
+  exit non-zero; `--force-unwire` unwires anyway, leaving the
   databases for `sails prune` (which sees them as orphans only once the worktree is removed).
 - `sails cleanup <branch> --force` — also works after the worktree directory was deleted: the
   container and DB names are recomputed from the branch. It refuses when the path that branch

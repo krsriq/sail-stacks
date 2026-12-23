@@ -4,14 +4,15 @@
 relying on the agent remembering the SKILL.md instructions — the two failure modes it closes
 (observed with lighter models):
 
-- **Forgotten teardown**: the agent calls `ExitWorktree` while the worktree's Sail container +
-  database are still up, leaving orphans to chase. The `PreToolUse` hook **blocks** the call
-  whenever `compose.sail-worktree.yaml` is present in the worktree and tells the agent to run
-  `sail-worktree teardown` first. (`teardown` deletes that marker on success, so the retry
-  passes.)
-- **Half-finished setup**: the agent creates/enters a worktree and stops before wiring the Sail
-  infra. The `PostToolUse` hook on `EnterWorktree` injects a reminder to run
-  `sail-worktree adopt` right away.
+- **Forgotten cleanup**: the agent removes the worktree with `ExitWorktree` while its container and
+  databases are still up. The `PreToolUse` hook **blocks** that whenever `compose.sail-worktree.yaml`
+  is present, and names the right steps: `ExitWorktree` with action `keep` (which always passes), then
+  `sails cleanup <branch>` in the main checkout.
+- **Half-finished setup**: the agent enters a worktree and stops before wiring the Sail infra. The
+  `PostToolUse` hook on `EnterWorktree` tells it to run `sails adopt`, and how to finish.
+
+It can't cover everything: Claude Code removes a clean, unnamed worktree itself when its session ends,
+and runs no hook for it. `sails create`, `adopt` and `cleanup` list what such removals leave behind.
 
 ## Install (once, for every project)
 
@@ -71,5 +72,4 @@ file, the command writes it either way). Merge this in yourself, adjusting the p
 - The `EnterWorktree` reminder fires only where `artisan` and a base compose file mentioning
   Sail exist, so a user-level install stays silent in every other repo.
 - Escape hatch: `SWT_GUARD_DISABLE=1` in the environment skips all checks.
-- If orphans already exist (teardown was skipped before the hook was installed), sweep them
-  with `sail-worktree prune` (dry-run; add `--force` to remove).
+- Leftovers that already exist: `sails prune` lists them.

@@ -57,14 +57,15 @@ See `skills/sails/reference.md` for details and troubleshooting.
 ```bash
 sails create payments-refactor   # worktree + app container on main's infra; frontend built
 sails dev payments-refactor      # background Vite HMR + queue + reverb; returns when ready
-sails cleanup payments-refactor  # stop container, drop DB, remove worktree
+sails cleanup payments-refactor  # remove container, databases, folder, and the branch if merged
 ```
 
 Each worktree gets its own app container (own port or Traefik hostname) but shares the
 main stack's database, Redis, object storage, and network. `list` / `ports` inspect,
-`prune` sweeps leftovers from skipped cleanups, `adopt` / `teardown` wire and unwire a
-worktree created externally (e.g. by an agent harness — see `hooks/` for a guard that
-enforces teardown-before-removal).
+`adopt` / `teardown` wire and unwire a worktree created externally (e.g. by an agent harness —
+see `hooks/` for a guard against removing it while wired). `cleanup` refuses a worktree that is
+dirty or in use by a session. `create`, `adopt` and `cleanup` also list leftovers of worktrees
+removed some other way; `prune --force <name>...` deletes them.
 
 Tests are the exception: each worktree gets a private, tmpfs-backed `mysql-test` server (same
 image as main's DB) so concurrent PHPUnit runs never wipe each other's schema. sails generates
@@ -94,7 +95,7 @@ mode, Reverb caveat, failure recovery).
 Projects            up [dir] [-d]  ·  down  ·  adopt [--force]  ·  release  ·  list
                     proxy up|down|status  ·  poweroff  ·  install-hooks [dir]|--user
 Worktrees           create <branch> [--fresh]  ·  cleanup <branch>  ·  adopt / teardown
-                    up|down [<branch>]  ·  dev [<branch>]  ·  list  ·  ports  ·  prune [--force]
+                    up|down [<branch>]  ·  dev [<branch>]  ·  list  ·  ports  ·  prune [--force] [<name>...]
 Namespace           sails worktree <cmd> …   (alias: sails wt)
 ```
 

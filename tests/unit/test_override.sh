@@ -85,6 +85,7 @@ rm -rf "$tmp2"
 # recreating the worktree's own database. Runs in a subshell with the Docker/DB seams stubbed,
 # so the redefinitions don't leak into later test files. SWT_DISABLE_TRAEFIK keeps it off Docker.
 rd="$(mktemp -d)"; mkdir -p "$rd/main" "$rd/wt"
+git init -q "$rd/wt"
 printf 'APP_URL=http://localhost:8080\nDB_DATABASE=laravel\n' > "$rd/main/.env"
 printf 'services:\n  laravel.test:\n    image: nginx\n' > "$rd/wt/compose.yaml"
 
@@ -107,4 +108,6 @@ reuse_wire 1 "$rd/r1.log"
 assert_eq "" "$(cat "$rd/r1.log")"                                "reuse_db=1 skips DB create+clone"
 # either way the override is regenerated (the point of a re-wire).
 assert_contains "$(cat "$rd/wt/compose.sail-worktree.yaml")" "swt-disabled" "re-wire regenerates the override"
+assert_eq no "$([[ -e "$rd/wt/.gitignore" ]] && echo yes || echo no)" "wiring leaves the tracked .gitignore alone"
+assert_contains "$(cat "$rd/wt/.git/info/exclude")" '/compose.sail-worktree.yaml' "wiring hides the override via info/exclude"
 rm -rf "$rd"
