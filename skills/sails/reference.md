@@ -32,7 +32,7 @@ Details for cases off the happy path (see `SKILL.md`). Flags are also in `sails 
   branch itself in that recovery mode.
 
 Inside a git worktree, `up`/`down`/`adopt`/`dev`/`ports`/`teardown`/`cleanup` auto-forward to
-`sail-worktree`; `list`/`proxy`/`poweroff`/`release` stay sails-global.
+`sails worktree`; `list`/`proxy`/`poweroff`/`release` stay sails-global.
 
 ## What full auto actually does
 

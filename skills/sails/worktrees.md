@@ -1,8 +1,8 @@
 # sails — worktree reference
 
 Details for worktree cases off the happy path (see `SKILL.md`). All commands shown as
-`sails <cmd>` — they forward to the bundled `sail-worktree` backend, whose `--help` has the
-full flag list (`sails create --help` etc.).
+`sails <cmd>` — they forward to `sails worktree`, whose `--help` has the full flag list
+(`sails worktree --help`, `sails create --help` etc.).
 
 ## Standalone flow (no harness)
 
@@ -55,6 +55,15 @@ the box.
   branch. Prefer `adopt --force --fresh` (drop + migrate clean) unless the user wants that
   old data — then `adopt --force` reuses it as-is. Surface which you chose. If several
   leftovers have piled up, run `sails prune` first.
+
+## Test database
+
+Each worktree runs PHPUnit against its own private `mysql-test` server (tmpfs, started by
+`adopt`/`create`/`up`), via a generated `.env.testing` — so test runs in different worktrees
+never need serializing, and the project needs no changes. Run tests with the worktree's own
+`./vendor/bin/sail`; main's container would use main's test DB. Never edit or commit
+`.env.testing` (regenerated on `adopt`, removed on `teardown`). Worktrees wired before this
+feature share main's test DB until `adopt --force`.
 
 ## Browser / Playwright testing
 

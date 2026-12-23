@@ -8,9 +8,8 @@ description: MUST use when starting OR finishing isolated branch/feature work in
 One CLI for running *more sails*: worktrees of one project side by side, and whole projects
 side by side — all sharing one Traefik proxy, all conflict-free. **Applies when:** the repo
 is a Laravel Sail project (base compose defines a `laravel.test` / `sail-*` service and
-`.env` exists). Worktree subcommands forward to the bundled `sail-worktree` backend — never
-call that binary directly; `sails worktree <cmd>` (alias `wt`) is the verbatim form when a
-flat spelling is ambiguous.
+`.env` exists). Worktree subcommands run via `sails worktree <cmd>` (alias `wt`) — the
+verbatim form, and the one to use when a flat spelling is ambiguous.
 
 ## Worktrees (the main flow)
 

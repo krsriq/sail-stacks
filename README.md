@@ -66,6 +66,13 @@ main stack's database, Redis, object storage, and network. `list` / `ports` insp
 worktree created externally (e.g. by an agent harness — see `hooks/` for a guard that
 enforces teardown-before-removal).
 
+Tests are the exception: each worktree gets a private, tmpfs-backed `mysql-test` server (same
+image as main's DB) so concurrent PHPUnit runs never wipe each other's schema. sails generates
+`.env.testing` (the worktree `.env` with `DB_HOST` pointed at that server, excluded via
+`.git/info/exclude`); Laravel reads it only under `APP_ENV=testing`, so the dev app keeps its
+cloned DB and the project needs no changes. Skipped for sqlite tests, and when the project ships
+its own `.env.testing` (then the older `TEST_DB_DATABASE` injection applies).
+
 Gitignored agent config never reaches a worktree through git, so `create` / `adopt`
 symlink it from the main checkout: `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/skills`,
 `.claude/agents`, `.claude/settings.local.json` — each only if main has it and the worktree
